@@ -148,7 +148,7 @@ export function ViewerHost() {
             </button>
             <button
               type="button"
-              onClick={() => ctx.tabs.dismissExternalChange(activeTab.id, activeTab.root)}
+              onClick={() => void ctx.tabs.dismissExternalChange(activeTab.id, activeTab.root)}
               className="rounded-md px-2 py-0.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-text"
             >
               Keep Mine

@@ -1,6 +1,6 @@
 import { Service, type Context } from 'cordis'
-import type { DirEntry } from '../ipc/fs'
-import { writeTextFile } from '../ipc/fs'
+import type { DirEntry, FileReadResult, WriteResult } from '../ipc/fs'
+import { readTextFile, writeTextFile } from '../ipc/fs'
 import { confirmAction } from '../dialog'
 import { isPathWithin } from '../../lib/path'
 import { ProjectBuckets, SnapshotNotifier } from '../store'
@@ -21,6 +21,8 @@ export interface Tab {
   size: number
   /** Last content loaded from / written to disk (for plain-text file tabs). */
   content?: string
+  /** Disk version `content` came from; saves refuse to overwrite any other version. */
+  version?: string
   /** Generic tab kind (`'file'` by default; plugins may open custom kinds like `'diff'`). */
   kind: string
   /** Optional plugin-owned payload; core never interprets this directly. */
@@ -69,7 +71,7 @@ interface ProjectTabBucket {
   activeTabId: string | null
   /** Latest unsaved editor text per tab id. Deliberately outside reactive snapshots. */
   drafts: Map<string, string>
-  /** Timestamps of recent in-app writes so watcher echoes don't flag self-writes. */
+  /** Timestamps of recent in-app writes, whose watcher echoes need a content check. */
   selfWrites: Map<string, number>
   saveError: string | null
   lastSavedAt: number | null
@@ -85,6 +87,10 @@ const EMPTY_SNAPSHOT: TabsSnapshot = {
   saveError: null,
   lastSavedAt: null,
   dirtyCounts: EMPTY_DIRTY_COUNTS,
+}
+
+function saveKey(root: string, id: string): string {
+  return `${root}\0${id}`
 }
 
 function createBucket(): ProjectTabBucket {
@@ -106,6 +112,8 @@ export class TabService extends Service {
   private activeRoot: string | null = null
   private snapshot: TabsSnapshot = EMPTY_SNAPSHOT
   private readonly notifier = new SnapshotNotifier('tabs')
+  /** Last save per project + tab; writes run concurrently in Rust, so chain them here. */
+  private readonly pendingSaves = new Map<string, Promise<boolean>>()
 
   constructor(ctx: Context) {
     super(ctx, 'tabs')
@@ -192,21 +200,49 @@ export class TabService extends Service {
     bucket.tabs = bucket.tabs.map((tab) => {
       if (!this.isFileTab(tab)) return tab
       if (!changedSet.has(tab.path)) return tab
-      const selfWriteAt = bucket.selfWrites.get(tab.path)
-      if (selfWriteAt !== undefined && now - selfWriteAt <= SELF_WRITE_WINDOW_MS) {
+      const selfWritten = bucket.selfWrites.has(tab.path)
+      // Our own save, or a tab with edits at stake: look at the contents first
+      // instead of guessing from the event.
+      if (tab.version !== undefined && (selfWritten || tab.dirty)) {
+        void this.compareWithDisk(root, tab.id)
         return tab
       }
+      if (selfWritten) return tab
       changed = true
-      if (tab.dirty) {
-        return tab.externalChange ? tab : { ...tab, externalChange: true }
-      }
-      return {
-        ...tab,
-        externalChange: false,
-        externalRevision: (tab.externalRevision ?? 0) + 1,
-      }
+      return this.markChangedOnDisk(tab)
     })
     if (changed) this.commit()
+  }
+
+  private markChangedOnDisk(tab: Tab): Tab {
+    if (tab.dirty) return { ...tab, externalChange: true }
+    return {
+      ...tab,
+      externalChange: false,
+      externalRevision: (tab.externalRevision ?? 0) + 1,
+    }
+  }
+
+  /** React to a disk change only if the contents differ from what the tab is based on. */
+  private async compareWithDisk(root: string, id: string): Promise<void> {
+    await this.pendingSaves.get(saveKey(root, id))?.catch(() => false)
+    const before = this.locateTab(id, root)
+    if (!before) return
+    // An unreadable or deleted file counts as different.
+    const version = await readTextFile(root, before.tab.path).then(
+      (result) => result.version,
+      () => null,
+    )
+    const current = this.locateTab(id, root)
+    // Saved or reloaded meanwhile: that brought its own up-to-date version.
+    if (!current || current.tab.version !== before.tab.version) return
+    if (version === current.tab.version) {
+      if (!current.tab.externalChange) return
+      this.updateTab(current.bucket, id, { externalChange: false })
+    } else {
+      this.updateTab(current.bucket, id, this.markChangedOnDisk(current.tab))
+    }
+    this.commit()
   }
 
   private locateTab(
@@ -482,28 +518,39 @@ export class TabService extends Service {
   }
 
   /** Called by viewers after loading the file from disk. */
-  setLoadedContent(id: string, content: string, size?: number, root?: string): void {
+  setLoadedContent(
+    id: string,
+    loaded: Pick<FileReadResult, 'content' | 'size' | 'version'>,
+    root?: string,
+  ): void {
     const located = this.locateTab(id, root)
     if (!located || !this.isFileTab(located.tab)) return
-    const sizeChanged = size !== undefined && located.tab.size !== size
-    if (located.tab.content === content && !sizeChanged) return
-    this.updateTab(located.bucket, id, {
-      content,
-      ...(size !== undefined ? { size } : {}),
-    })
+    const { tab } = located
+    const { version } = loaded
+    if (tab.dirty && tab.version !== undefined && tab.version !== version) {
+      // Viewers re-read on every mount. The unsaved edits are still based on the
+      // old version; adopting the new one here would hide the conflict from save.
+      if (tab.externalChange) return
+      this.updateTab(located.bucket, id, { externalChange: true })
+    } else {
+      if (tab.content === loaded.content && tab.size === loaded.size && tab.version === version) {
+        return
+      }
+      this.updateTab(located.bucket, id, { content: loaded.content, size: loaded.size, version })
+    }
     this.commit()
   }
 
   /** Only notify when the dirty flag actually flips. */
   setDirty(id: string, dirty: boolean, root?: string): void {
     const located = this.locateTab(id, root)
-    if (!located || located.tab.dirty === dirty) return
+    if (!located) return
+    // Back to the baseline: a leftover draft would shadow later disk reloads.
+    if (!dirty) located.bucket.drafts.delete(id)
+    if (located.tab.dirty === dirty) return
     const handler = this.host.fileHandlers.get(located.tab.handlerId)
     if (!handler?.canEdit) return
-    this.updateTab(located.bucket, id, {
-      dirty,
-      ...(dirty ? {} : { externalChange: false }),
-    })
+    this.updateTab(located.bucket, id, { dirty })
     this.commit()
   }
 
@@ -520,10 +567,27 @@ export class TabService extends Service {
     this.commit()
   }
 
-  dismissExternalChange(id: string, root?: string): void {
+  /** Keep the unsaved edits, rebased on what is on disk now so the next save goes through. */
+  async dismissExternalChange(id: string, root?: string): Promise<void> {
     const located = this.locateTab(id, root)
     if (!located || !located.tab.externalChange) return
-    this.updateTab(located.bucket, id, { externalChange: false })
+    const disk = await readTextFile(located.root, located.tab.path).catch(() => null)
+    const current = this.locateTab(id, located.root)
+    if (!current || !current.tab.externalChange) return
+    if (!disk || disk.tooLarge || disk.binary) {
+      // Nothing to rebase on; saving will still ask before overwriting.
+      this.updateTab(current.bucket, id, { externalChange: false })
+    } else {
+      const dirty = current.tab.dirty && current.bucket.drafts.get(id) !== disk.content
+      if (!dirty) current.bucket.drafts.delete(id)
+      this.updateTab(current.bucket, id, {
+        content: disk.content,
+        size: disk.size,
+        version: disk.version,
+        dirty,
+        externalChange: false,
+      })
+    }
     this.commit()
   }
 
@@ -534,21 +598,47 @@ export class TabService extends Service {
   async saveTab(id: string, root?: string): Promise<boolean> {
     const located = this.locateTab(id, root)
     if (!located) return false
+    const key = saveKey(located.root, id)
+    const previous = this.pendingSaves.get(key)
+    const save = previous
+      ? previous.catch(() => false).then(() => this.performSave(id, located.root))
+      : this.performSave(id, located.root)
+    this.pendingSaves.set(key, save)
+    try {
+      return await save
+    } finally {
+      if (this.pendingSaves.get(key) === save) this.pendingSaves.delete(key)
+    }
+  }
+
+  /** Clear the saved draft, unless the user kept typing while the write was in flight. */
+  private settleDraft(bucket: ProjectTabBucket, id: string, saved: string | undefined): boolean {
+    const draft = bucket.drafts.get(id)
+    if (draft !== undefined && draft !== saved) return false
+    bucket.drafts.delete(id)
+    return true
+  }
+
+  private async performSave(id: string, root: string): Promise<boolean> {
+    const located = this.locateTab(id, root)
+    if (!located) return false
     const { bucket, tab } = located
     const handler = this.host.fileHandlers.get(tab.handlerId)
     if (!handler?.canEdit) return false
 
     if (handler.save) {
       if (!tab.dirty) return false
+      const draftAtSave = bucket.drafts.get(id)
       try {
         if (this.isFileTab(tab)) bucket.selfWrites.set(tab.path, Date.now())
         const result = await handler.save(this.host, tab)
         const current = this.locateTab(id, located.root)
         if (!current) return false
-        current.bucket.drafts.delete(id)
+        const settled = this.settleDraft(current.bucket, id, draftAtSave)
         this.updateTab(current.bucket, id, {
-          dirty: false,
+          dirty: !settled,
           externalChange: false,
+          version: result?.version,
           ...(result?.content !== undefined ? { content: result.content } : {}),
           ...(result?.size !== undefined ? { size: result.size } : {}),
         })
@@ -566,26 +656,49 @@ export class TabService extends Service {
 
     if (!this.isFileTab(tab)) return false
     if (!tab.dirty && !bucket.drafts.has(id)) return false
-    const text = bucket.drafts.get(id) ?? tab.content ?? ''
-    bucket.selfWrites.set(tab.path, Date.now())
-    try {
-      await writeTextFile(tab.root, tab.path, text)
-    } catch (error) {
+    let text = bucket.drafts.get(id) ?? tab.content ?? ''
+    let expectedVersion = tab.version ?? null
+    let outcome: WriteResult
+    for (;;) {
+      bucket.selfWrites.set(tab.path, Date.now())
+      try {
+        outcome = await writeTextFile(tab.root, tab.path, text, expectedVersion)
+      } catch (error) {
+        bucket.selfWrites.delete(tab.path)
+        bucket.saveError = error instanceof Error ? error.message : String(error)
+        this.commit()
+        return false
+      }
+      if (!outcome.conflict) break
+
       bucket.selfWrites.delete(tab.path)
-      bucket.saveError = error instanceof Error ? error.message : String(error)
-      this.commit()
-      return false
+      const overwrite = await confirmAction(
+        `"${tab.name}" changed on disk since you opened it. Overwrite those changes with yours?`,
+        { title: 'File Changed on Disk', danger: true, okLabel: 'Overwrite' },
+      )
+      const latest = this.locateTab(id, located.root)
+      // Closed, or reloaded from disk, while the dialog was open.
+      if (!latest || !latest.tab.dirty) return false
+      if (!overwrite) {
+        this.updateTab(latest.bucket, id, { externalChange: true })
+        this.commit()
+        return false
+      }
+      text = latest.bucket.drafts.get(id) ?? text
+      // Only covers the version just confirmed; a newer change asks again.
+      expectedVersion = outcome.version
     }
     // The tab (or its project) may have been closed while the write was in flight.
     const current = this.locateTab(id, located.root)
     if (!current) return false
-    current.bucket.drafts.delete(id)
+    const settled = this.settleDraft(current.bucket, id, text)
     current.bucket.selfWrites.set(tab.path, Date.now())
     this.updateTab(current.bucket, id, {
       content: text,
-      dirty: false,
+      dirty: !settled,
       externalChange: false,
-      size: new TextEncoder().encode(text).length,
+      size: outcome.size,
+      version: outcome.version,
     })
     current.bucket.saveError = null
     current.bucket.lastSavedAt = Date.now()

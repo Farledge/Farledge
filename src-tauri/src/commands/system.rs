@@ -10,6 +10,7 @@ use tauri::window::Color;
 use tauri::{AppHandle, Theme, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
+use super::blocking;
 use super::fs::{canonical_root, resolve_existing};
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -66,9 +67,8 @@ pub fn next_window_label() -> String {
 }
 
 #[tauri::command]
-pub fn canonicalize_root(path: String) -> Result<String, String> {
-    let canonical = canonical_root(&path)?;
-    Ok(canonical.to_string_lossy().into_owned())
+pub async fn canonicalize_root(path: String) -> Result<String, String> {
+    blocking(move || Ok(canonical_root(&path)?.to_string_lossy().into_owned())).await
 }
 
 #[tauri::command]
@@ -105,8 +105,9 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 
 /// Open a new native Tauri window with its own Cordis + React runtime.
 /// Optionally starts with a project (validated + query-encoded) already open.
+/// Must stay async: building a window in a sync command deadlocks on Windows.
 #[tauri::command]
-pub fn create_window(app: AppHandle, initial_root: Option<String>) -> Result<String, String> {
+pub async fn create_window(app: AppHandle, initial_root: Option<String>) -> Result<String, String> {
     let (title, url_path) = project_window_target(initial_root.as_deref())?;
     let label = next_window_label();
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url_path.into()))

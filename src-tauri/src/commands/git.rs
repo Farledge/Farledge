@@ -19,6 +19,7 @@ use std::process::{Command, Output};
 
 use serde::Serialize;
 
+use super::blocking;
 use super::fs::{canonical_root, MAX_TEXT_BYTES};
 
 // ---------------------------------------------------------------------------
@@ -111,6 +112,16 @@ fn run_git(cwd: &Path, args: &[String], read_only: bool) -> Result<Output, Strin
 fn run_git_str(cwd: &Path, args: &[&str], read_only: bool) -> Result<Output, String> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     run_git(cwd, &owned, read_only)
+}
+
+/// Run a mutating git subcommand on exact paths. Without `--literal-pathspecs`
+/// git treats them as globs, so `[id].tsx` would also match `i.tsx`.
+fn run_git_on_paths(cwd: &Path, subcommand: &[&str], paths: &[String]) -> Result<Output, String> {
+    let mut args = vec!["--literal-pathspecs".to_string()];
+    args.extend(subcommand.iter().map(|arg| (*arg).to_string()));
+    args.push("--".to_string());
+    args.extend_from_slice(paths);
+    run_git(cwd, &args, false)
 }
 
 fn stderr_text(output: &Output) -> String {
@@ -714,9 +725,7 @@ pub fn git_stage_impl(root: &str, repo_paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut args = vec!["add".to_string(), "--".to_string()];
-    args.extend(paths);
-    let output = run_git(&repo_root, &args, false)?;
+    let output = run_git_on_paths(&repo_root, &["add"], &paths)?;
     ensure_success(&output, "git add")
 }
 
@@ -728,13 +737,12 @@ pub fn git_unstage_impl(root: &str, repo_paths: &[String]) -> Result<(), String>
         return Ok(());
     }
     let with_head = has_head(&repo_root)?;
-    let mut args: Vec<String> = if with_head {
-        vec!["reset".into(), "HEAD".into(), "--".into()]
+    let subcommand: &[&str] = if with_head {
+        &["reset", "HEAD"]
     } else {
-        vec!["rm".into(), "--cached".into(), "--".into()]
+        &["rm", "--cached"]
     };
-    args.extend(paths);
-    let output = run_git(&repo_root, &args, false)?;
+    let output = run_git_on_paths(&repo_root, subcommand, &paths)?;
     ensure_success(&output, if with_head { "git reset" } else { "git rm --cached" })
 }
 
@@ -776,18 +784,14 @@ pub fn git_discard_impl(
     let untracked = validate_repo_paths(untracked_paths)?;
 
     if !tracked.is_empty() {
-        let mut args: Vec<String> = vec!["restore".into(), "--worktree".into(), "--".into()];
-        args.extend(tracked.clone());
-        let output = run_git(&repo_root, &args, false)?;
+        let output = run_git_on_paths(&repo_root, &["restore", "--worktree"], &tracked)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let unsupported = stderr.contains("unknown option")
                 || stderr.contains("not a git command")
                 || stderr.contains("is not a git command");
             if unsupported {
-                let mut fallback: Vec<String> = vec!["checkout".into(), "--".into()];
-                fallback.extend(tracked);
-                let checkout = run_git(&repo_root, &fallback, false)?;
+                let checkout = run_git_on_paths(&repo_root, &["checkout"], &tracked)?;
                 ensure_success(&checkout, "git checkout")?;
             } else {
                 ensure_success(&output, "git restore")?;
@@ -891,16 +895,6 @@ pub fn git_log_impl(root: &str, limit: usize) -> Result<Vec<GitCommitSummary>, S
 // ---------------------------------------------------------------------------
 // Tauri commands (async + blocking pool)
 // ---------------------------------------------------------------------------
-
-async fn blocking<T, F>(task: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|err| format!("Git task failed: {err}"))?
-}
 
 #[tauri::command]
 pub async fn git_status(root: String) -> Result<GitStatus, String> {
@@ -1010,6 +1004,46 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn path_commands_treat_glob_characters_literally() {
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let target = vec!["[id].tsx".to_string()];
+        let staged = |root: &str| -> Vec<String> {
+            git_status_impl(root)
+                .unwrap()
+                .entries
+                .into_iter()
+                .filter(|entry| entry.staged)
+                .map(|entry| entry.repo_path)
+                .collect()
+        };
+        write_file(&root, "[id].tsx", "1\n");
+        write_file(&root, "i.tsx", "1\n");
+
+        // Unborn branch: stage / unstage only the named file.
+        git_stage_impl(&root, &target).unwrap();
+        assert_eq!(staged(&root), target);
+        git_ok(Path::new(&root), &["add", "."]);
+        git_unstage_impl(&root, &target).unwrap();
+        assert_eq!(staged(&root), vec!["i.tsx".to_string()]);
+
+        git_ok(Path::new(&root), &["add", "."]);
+        git_ok(Path::new(&root), &["commit", "-qm", "init"]);
+        write_file(&root, "[id].tsx", "2\n");
+        write_file(&root, "i.tsx", "2\n");
+
+        git_ok(Path::new(&root), &["add", "."]);
+        git_unstage_impl(&root, &target).unwrap();
+        assert_eq!(staged(&root), vec!["i.tsx".to_string()]);
+
+        git_discard_impl(&root, &target, &[]).unwrap();
+        let read = |name: &str| fs::read_to_string(Path::new(&root).join(name)).unwrap();
+        assert_eq!(read("[id].tsx"), "1\n");
+        assert_eq!(read("i.tsx"), "2\n");
     }
 
     #[test]

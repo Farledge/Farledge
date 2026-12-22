@@ -30,6 +30,8 @@ export interface HandlerIconProps {
 export interface SaveResult {
   content?: string
   size?: number
+  /** Disk version after the save, if known (see `FileReadResult.version`). */
+  version?: string
 }
 
 export interface FileHandler {

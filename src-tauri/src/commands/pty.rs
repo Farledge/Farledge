@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -20,7 +20,9 @@ use portable_pty::{
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
+use tauri::Manager;
 
+use super::blocking;
 use super::fs::canonical_root;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +32,9 @@ const DEFAULT_ROWS: u16 = 24;
 const MIN_DIMENSION: u16 = 2;
 const MAX_DIMENSION: u16 = 1000;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
+const WRITE_CHUNK_SIZE: usize = 4 * 1024;
+/// Input accepted but not yet consumed by the terminal, per session.
+const MAX_QUEUED_INPUT: usize = 16 * 1024 * 1024;
 const KILL_GRACE: Duration = Duration::from_millis(350);
 
 // ---------------------------------------------------------------------------
@@ -142,11 +147,14 @@ struct PtySession {
     owner_window: String,
     cwd: String,
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
+    input_tx: Option<Sender<Vec<u8>>>,
+    queued_input: Arc<AtomicUsize>,
+    /// Tells the reader and writer threads to stop at their next wake-up.
+    closing: Arc<AtomicBool>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     pid: Option<u32>,
-    reader_thread: Option<JoinHandle<()>>,
-    done_rx: Option<Receiver<()>>,
+    /// Signalled once the reader has drained the PTY and reaped the shell.
+    done_rx: Receiver<()>,
 }
 
 #[derive(Default)]
@@ -164,9 +172,7 @@ impl Drop for PtyState {
                 .map(|(_, session)| session)
                 .collect::<Vec<_>>(),
         };
-        for session in sessions {
-            shutdown_session(session);
-        }
+        shutdown_sessions(sessions);
     }
 }
 
@@ -179,20 +185,38 @@ fn lock_sessions(
         .map_err(|_| "Terminal state is unavailable".to_string())
 }
 
-fn shutdown_session(mut session: PtySession) {
-    // Ask the shell to hang up (SIGHUP on Unix, TerminateProcess on Windows).
-    let _ = session.killer.kill();
-    // Closing our ends also sends EOF / hangup to the PTY slave.
-    drop(session.writer.take());
-    drop(session.master.take());
+/// Returns the sessions whose reader has not finished by `deadline`.
+fn wait_until(sessions: Vec<PtySession>, deadline: Instant) -> Vec<PtySession> {
+    sessions
+        .into_iter()
+        .filter(|session| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            session.done_rx.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout)
+        })
+        .collect()
+}
 
-    let finished = match session.done_rx.take() {
-        Some(rx) => rx.recv_timeout(KILL_GRACE).is_ok(),
-        None => true,
-    };
+/// Shut sessions down together, in bounded time (at most two grace periods).
+///
+/// The I/O threads are deliberately not joined: a process that outlives the
+/// shell (`cmd & disown`, `setsid cmd`) keeps the PTY open, so the reader sees
+/// no EOF until that process exits. A leftover reader stops on the next output
+/// or EOF, whichever comes first.
+fn shutdown_sessions(mut sessions: Vec<PtySession>) {
+    for session in &mut sessions {
+        session.closing.store(true, Ordering::SeqCst);
+        // Ask the shell to hang up (SIGHUP on Unix, TerminateProcess on Windows).
+        let _ = session.killer.kill();
+        drop(session.input_tx.take());
+        drop(session.master.take());
+    }
 
-    if !finished {
-        #[cfg(unix)]
+    let stubborn = wait_until(sessions, Instant::now() + KILL_GRACE);
+    if stubborn.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    for session in &stubborn {
         if let Some(pid) = session.pid {
             // The shell is a session/process-group leader; take down the group
             // if it ignored SIGHUP so no orphan shell survives.
@@ -203,10 +227,7 @@ fn shutdown_session(mut session: PtySession) {
             }
         }
     }
-
-    if let Some(thread) = session.reader_thread.take() {
-        let _ = thread.join();
-    }
+    wait_until(stubborn, Instant::now() + KILL_GRACE);
 }
 
 pub fn clamp_dimensions(cols: u16, rows: u16) -> (u16, u16) {
@@ -227,13 +248,17 @@ fn reader_loop(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn Child + Send + Sync>,
     on_event: Channel<PtyEvent>,
-    done_tx: mpsc::Sender<()>,
+    closing: Arc<AtomicBool>,
+    done_tx: Sender<()>,
 ) {
     let mut buffer = vec![0u8; READ_CHUNK_SIZE];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
+                if closing.load(Ordering::SeqCst) {
+                    break;
+                }
                 let data_base64 = STANDARD.encode(&buffer[..count]);
                 if on_event
                     .send(PtyEvent::Output { data_base64 })
@@ -249,12 +274,37 @@ fn reader_loop(
         }
     }
 
+    // Release our end of the PTY before waiting on the shell.
+    drop(reader);
+
     let code = match child.wait() {
         Ok(status) => Some(status.exit_code() as i32),
         Err(_) => None,
     };
     let _ = on_event.send(PtyEvent::Exit { code });
     let _ = done_tx.send(());
+}
+
+/// Feeds queued input to the PTY in order. Writes block while the foreground
+/// program is not reading, and so does dropping the writer (it sends EOF), which
+/// is why the writer lives entirely on this thread.
+fn writer_loop(
+    mut writer: Box<dyn Write + Send>,
+    input_rx: Receiver<Vec<u8>>,
+    queued_input: Arc<AtomicUsize>,
+    closing: Arc<AtomicBool>,
+) {
+    for data in input_rx {
+        for chunk in data.chunks(WRITE_CHUNK_SIZE) {
+            if closing.load(Ordering::SeqCst) {
+                return;
+            }
+            if writer.write_all(chunk).and_then(|_| writer.flush()).is_err() {
+                return;
+            }
+            queued_input.fetch_sub(chunk.len(), Ordering::SeqCst);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +342,7 @@ pub fn pty_spawn_impl(
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
 
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(command)
         .map_err(|err| format!("Cannot start shell {}: {err}", shell.program))?;
@@ -315,29 +365,40 @@ pub fn pty_spawn_impl(
         NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
     );
 
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let thread_name = format!("farledge-pty-{id}");
-    let reader_thread = match thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || reader_loop(reader, child, on_event, done_tx))
+    let closing = Arc::new(AtomicBool::new(false));
+    let queued_input = Arc::new(AtomicUsize::new(0));
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+    let writer_queued = queued_input.clone();
+    let writer_closing = closing.clone();
+    if let Err(err) = thread::Builder::new()
+        .name(format!("farledge-pty-in-{id}"))
+        .spawn(move || writer_loop(writer, input_rx, writer_queued, writer_closing))
     {
-        Ok(handle) => handle,
-        Err(err) => {
-            let mut killer = killer;
-            let _ = killer.kill();
-            return Err(format!("Cannot start terminal reader thread: {err}"));
-        }
-    };
+        let _ = child.kill();
+        return Err(format!("Cannot start terminal writer thread: {err}"));
+    }
+
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let reader_closing = closing.clone();
+    if let Err(err) = thread::Builder::new()
+        .name(format!("farledge-pty-{id}"))
+        .spawn(move || reader_loop(reader, child, on_event, reader_closing, done_tx))
+    {
+        let mut killer = killer;
+        let _ = killer.kill();
+        return Err(format!("Cannot start terminal reader thread: {err}"));
+    }
 
     let session = PtySession {
         owner_window: owner_window.to_string(),
         cwd: cwd_string.clone(),
         master: Some(pair.master),
-        writer: Some(writer),
+        input_tx: Some(input_tx),
+        queued_input,
+        closing,
         killer,
         pid,
-        reader_thread: Some(reader_thread),
-        done_rx: Some(done_rx),
+        done_rx,
     };
     lock_sessions(state)?.insert(id.clone(), session);
 
@@ -348,27 +409,29 @@ pub fn pty_spawn_impl(
     })
 }
 
+/// Queue input for the session's writer thread; never blocks on the PTY.
 pub fn pty_write_impl(
     state: &PtyState,
     window_label: &str,
     id: &str,
     data: &str,
 ) -> Result<(), String> {
-    let mut sessions = lock_sessions(state)?;
+    let sessions = lock_sessions(state)?;
     let session = sessions
-        .get_mut(id)
+        .get(id)
         .filter(|session| session.owner_window == window_label)
         .ok_or_else(|| format!("Terminal session not found: {id}"))?;
-    let writer = session
-        .writer
-        .as_mut()
+    let input_tx = session
+        .input_tx
+        .as_ref()
         .ok_or_else(|| "Terminal session is closed".to_string())?;
-    writer
-        .write_all(data.as_bytes())
-        .map_err(|err| format!("Cannot write to terminal: {err}"))?;
-    writer
-        .flush()
-        .map_err(|err| format!("Cannot flush terminal input: {err}"))
+    if session.queued_input.load(Ordering::SeqCst) + data.len() > MAX_QUEUED_INPUT {
+        return Err("Terminal is not reading input; too much is already queued".into());
+    }
+    session.queued_input.fetch_add(data.len(), Ordering::SeqCst);
+    input_tx
+        .send(data.as_bytes().to_vec())
+        .map_err(|_| "Terminal session is closed".to_string())
 }
 
 pub fn pty_resize_impl(
@@ -409,10 +472,8 @@ pub fn pty_kill_impl(state: &PtyState, window_label: &str, id: &str) -> Result<(
             Some(_) => return Err(format!("Terminal session not found: {id}")),
         }
     };
-    // Never hold the global map lock while killing / joining the reader thread.
-    if let Some(session) = session {
-        shutdown_session(session);
-    }
+    // Never hold the global map lock while waiting for shells to exit.
+    shutdown_sessions(session.into_iter().collect());
     Ok(())
 }
 
@@ -438,9 +499,7 @@ pub fn pty_kill_for_cwd_impl(
             .filter_map(|id| sessions.remove(&id))
             .collect()
     };
-    for session in removed {
-        shutdown_session(session);
-    }
+    shutdown_sessions(removed);
     Ok(())
 }
 
@@ -461,9 +520,7 @@ pub fn cleanup_window_ptys(state: &PtyState, window_label: &str) {
             .filter_map(|id| sessions.remove(&id))
             .collect()
     };
-    for session in removed {
-        shutdown_session(session);
-    }
+    shutdown_sessions(removed);
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +539,9 @@ pub fn pty_spawn(
     pty_spawn_impl(&state, window.label(), &cwd, cols, rows, on_event)
 }
 
+// `pty_write` and `pty_resize` stay synchronous on purpose: the main thread
+// delivers them in call order, while the blocking pool could reorder keystrokes.
+// Neither blocks: writes are only queued here.
 #[tauri::command]
 pub fn pty_write(
     window: tauri::WebviewWindow,
@@ -504,21 +564,13 @@ pub fn pty_resize(
 }
 
 #[tauri::command]
-pub fn pty_kill(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, PtyState>,
-    id: String,
-) -> Result<(), String> {
-    pty_kill_impl(&state, window.label(), &id)
+pub async fn pty_kill(window: tauri::WebviewWindow, id: String) -> Result<(), String> {
+    blocking(move || pty_kill_impl(&window.state::<PtyState>(), window.label(), &id)).await
 }
 
 #[tauri::command]
-pub fn pty_kill_for_cwd(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, PtyState>,
-    cwd: String,
-) -> Result<(), String> {
-    pty_kill_for_cwd_impl(&state, window.label(), &cwd)
+pub async fn pty_kill_for_cwd(window: tauri::WebviewWindow, cwd: String) -> Result<(), String> {
+    blocking(move || pty_kill_for_cwd_impl(&window.state::<PtyState>(), window.label(), &cwd)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -528,8 +580,6 @@ pub fn pty_kill_for_cwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::Sender;
-    use std::sync::Arc;
     use tauri::ipc::InvokeResponseBody;
 
     #[test]
@@ -699,6 +749,76 @@ mod tests {
         assert!(saw_exit, "expected an exit event after killing the shell");
 
         pty_kill_for_cwd_impl(&state, "win-test", &cwd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_does_not_wait_for_processes_that_outlive_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let state = PtyState::default();
+        // The subshell ignores SIGHUP and keeps the PTY open after the shell dies.
+        let command = "(trap '' HUP; echo HOLDER_$((40+2)); exec sleep 6) &\n";
+        let mut receivers = Vec::new();
+        for _ in 0..3 {
+            let (channel, rx) = collect_channel();
+            let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+            pty_write_impl(&state, "win-a", &spawned.id, command).unwrap();
+            let output =
+                wait_for_output(&rx, |text| text.contains("HOLDER_42"), Duration::from_secs(8));
+            assert!(output.contains("HOLDER_42"), "got: {output:?}");
+            receivers.push(rx);
+        }
+
+        // Window teardown runs on the main thread and must stay bounded overall,
+        // not per session.
+        let started = Instant::now();
+        cleanup_window_ptys(&state, "win-a");
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        assert!(state.sessions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_input_to_a_busy_program_does_not_block_and_keeps_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let state = PtyState::default();
+        let (channel, rx) = collect_channel();
+        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        let write = |data: &str| pty_write_impl(&state, "win-a", &spawned.id, data);
+
+        // Ignore input for a while, then consume exactly what was sent.
+        let lines: Vec<String> = (0..20_000).map(|n| format!("line-{n:06}\n")).collect();
+        let total: usize = lines.iter().map(String::len).sum();
+        write(&format!(
+            "stty raw -echo; echo READY_$((40+2)); sleep 1; head -c {total} > got.txt; stty sane; echo DONE_$((40+2))\n"
+        ))
+        .unwrap();
+        let output = wait_for_output(&rx, |text| text.contains("READY_42"), Duration::from_secs(8));
+        assert!(output.contains("READY_42"), "got: {output:?}");
+
+        let started = Instant::now();
+        for batch in lines.chunks(500) {
+            write(&batch.concat()).unwrap();
+        }
+        pty_resize_impl(&state, "win-a", &spawned.id, 100, 30).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+
+        let output = wait_for_output(&rx, |text| text.contains("DONE_42"), Duration::from_secs(10));
+        assert!(output.contains("DONE_42"), "got: {output:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("got.txt")).unwrap(), lines.concat());
+
+        // Closing with input still stuck in the queue is bounded too, and the
+        // queue refuses to grow without limit.
+        write("stty raw -echo; echo BUSY_$((40+2)); sleep 6\n").unwrap();
+        let output = wait_for_output(&rx, |text| text.contains("BUSY_42"), Duration::from_secs(8));
+        assert!(output.contains("BUSY_42"), "got: {output:?}");
+        write(&"x".repeat(MAX_QUEUED_INPUT - 1024)).unwrap();
+        assert!(write(&"x".repeat(MAX_QUEUED_INPUT / 2)).is_err());
+        let started = Instant::now();
+        pty_kill_impl(&state, "win-a", &spawned.id).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     }
 
     #[cfg(unix)]

@@ -76,6 +76,13 @@ interface ProjectScopeConfig {
 }
 
 /**
+ * Pending watcher releases by root. Rust commands run concurrently, so reopening
+ * a project must wait for the previous scope's unwatch; otherwise that late
+ * unwatch would detach the new scope's watcher.
+ */
+const watchReleases = new Map<string, Promise<void>>()
+
+/**
  * Disposable per-project Cordis scope. Everything it starts (the Rust watcher
  * and the Tauri event subscription) is owned by `ctx.effect` and torn down
  * automatically when its fiber is disposed (project close or window unload).
@@ -90,6 +97,7 @@ const projectScope = {
       let watching = false
 
       const start = async () => {
+        await watchReleases.get(root)
         if (disposed) return
         try {
           await watchProject(root)
@@ -97,10 +105,7 @@ const projectScope = {
         } catch (error) {
           if (!disposed) onWatcherError(`File watcher unavailable: ${String(error)}`)
         }
-        if (disposed) {
-          if (watching) await unwatchProject(root).catch(() => undefined)
-          return
-        }
+        if (disposed) return
         try {
           const off = await listenFsChanged((payload) => {
             if (payload.root === root) onFileChange(payload)
@@ -112,20 +117,24 @@ const projectScope = {
         }
       }
 
-      void start()
+      const started = start()
 
       return async () => {
         disposed = true
         unlisten?.()
         unlisten = undefined
-        if (watching) {
+        const release = started.then(async () => {
+          if (!watching) return
           watching = false
           try {
             await unwatchProject(root)
           } catch (error) {
             console.error('[farledge] failed to stop watcher', error)
           }
-        }
+        })
+        watchReleases.set(root, release)
+        await release
+        if (watchReleases.get(root) === release) watchReleases.delete(root)
       }
     }, `project-watch(${root})`)
   },

@@ -28,7 +28,7 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
         } else if (result.tooLarge) {
           setNotice('tooLarge')
         } else {
-          ctx.tabs.setLoadedContent(tab.id, result.content, result.size, tab.root)
+          ctx.tabs.setLoadedContent(tab.id, result, tab.root)
         }
         setLoading(false)
       })

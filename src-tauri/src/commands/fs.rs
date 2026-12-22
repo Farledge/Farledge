@@ -5,16 +5,24 @@
 //! The pure `*_impl` helpers are unit-tested without a Tauri runtime.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::hash::Hasher;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::UNIX_EPOCH;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::Serialize;
 
+use super::blocking;
+
 /// Text files larger than this are flagged `tooLarge` instead of being read into the webview.
 pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
+/// Makes a save's version check and write one step for every window of this app,
+/// and keeps reads from observing the in-place fallback half-written.
+static FILE_IO: RwLock<()> = RwLock::new(());
 /// Images / binary previews are capped at 20 MB.
 pub const MAX_BINARY_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -38,6 +46,18 @@ pub struct FileReadResult {
     pub modified_ms: Option<u64>,
     pub binary: bool,
     pub too_large: bool,
+    /// Fingerprint to pass back when saving.
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteResult {
+    /// The file no longer matches the expected version; nothing was written.
+    pub conflict: bool,
+    /// Version now on disk (after the write, or the conflicting one).
+    pub version: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -239,9 +259,11 @@ pub fn read_text_file_impl(root: &str, path: &str) -> Result<FileReadResult, Str
             modified_ms: modified,
             binary: false,
             too_large: true,
+            version: large_version(&meta),
         });
     }
     let bytes = fs::read(&file_path).map_err(|err| format!("Cannot read file: {err}"))?;
+    let version = content_version(&bytes);
     if bytes.contains(&0) {
         return Ok(FileReadResult {
             content: String::new(),
@@ -249,6 +271,7 @@ pub fn read_text_file_impl(root: &str, path: &str) -> Result<FileReadResult, Str
             modified_ms: modified,
             binary: true,
             too_large: false,
+            version,
         });
     }
     match String::from_utf8(bytes) {
@@ -258,6 +281,7 @@ pub fn read_text_file_impl(root: &str, path: &str) -> Result<FileReadResult, Str
             modified_ms: modified,
             binary: false,
             too_large: false,
+            version,
         }),
         Err(_) => Ok(FileReadResult {
             content: String::new(),
@@ -265,6 +289,7 @@ pub fn read_text_file_impl(root: &str, path: &str) -> Result<FileReadResult, Str
             modified_ms: modified,
             binary: true,
             too_large: false,
+            version,
         }),
     }
 }
@@ -307,23 +332,173 @@ pub fn read_binary_base64_impl(root: &str, path: &str) -> Result<BinaryReadResul
     })
 }
 
-pub fn write_text_file_impl(root: &str, path: &str, content: &str) -> Result<(), String> {
+/// Fingerprint of file contents, compared only within one app run. Content is
+/// used rather than mtime so `touch` or a no-op checkout is not a conflict.
+fn content_version(bytes: &[u8]) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    format!("{:016x}-{}", hasher.finish(), bytes.len())
+}
+
+/// Files past the editor limit are not read, so size and mtime have to do.
+fn large_version(meta: &fs::Metadata) -> String {
+    format!("large-{}-{:?}", meta.len(), modified_ms(meta))
+}
+
+const TEMP_PREFIX: &str = ".farledge-";
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Temporary files created by saves; the watcher does not report them.
+pub fn is_temp_file_name(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
+}
+
+fn temp_path_beside(path: &Path) -> PathBuf {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+    path.with_file_name(format!(
+        "{TEMP_PREFIX}{}-{}{TEMP_SUFFIX}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// True when replacing `path` by a rename would lose something a plain write keeps.
+#[cfg(unix)]
+fn must_write_in_place(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() > 1 {
+        return true;
+    }
+    // `fs::copy` carries permission bits but not POSIX ACLs on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(raw_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            let size = unsafe {
+                libc::getxattr(
+                    raw_path.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            return size > 0;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    false
+}
+
+#[cfg(not(unix))]
+fn must_write_in_place(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `temp` ended up with the owner and group of the original file.
+#[cfg(unix)]
+fn matches_owner(temp: &Path, original: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(temp)?;
+    Ok(meta.uid() == original.uid()
+        && (meta.gid() == original.gid()
+            || std::os::unix::fs::chown(temp, None, Some(original.gid())).is_ok()))
+}
+
+#[cfg(not(unix))]
+fn matches_owner(_temp: &Path, _original: &fs::Metadata) -> io::Result<bool> {
+    Ok(true)
+}
+
+fn write_in_place(mut file: File, bytes: &[u8]) -> io::Result<()> {
+    // Overwrite first and trim afterwards, so a full disk is less likely to
+    // leave an empty file behind.
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
+}
+
+/// Write a sibling temp file and rename it over `path`. Returns `false`, with
+/// `path` untouched, when the file can only be written in place.
+fn try_replace(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<bool> {
+    let temp = temp_path_beside(path);
+    let result = (|| {
+        // Copying first carries over permissions and platform metadata.
+        match fs::copy(path, &temp) {
+            Ok(_) => {}
+            // The directory is not writable, but the file itself is.
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        if !matches_owner(&temp, meta)? {
+            return Ok(false);
+        }
+        write_in_place(OpenOptions::new().write(true).open(&temp)?, bytes)?;
+        // Renaming fails on e.g. bind-mounted files or files locked on Windows.
+        Ok(fs::rename(&temp, path).is_ok())
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn replace_contents(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<()> {
+    // Opening for write also rejects read-only files, which a rename would replace.
+    let file = OpenOptions::new().write(true).open(path)?;
+    if !must_write_in_place(path, meta) && try_replace(path, meta, bytes)? {
+        return Ok(());
+    }
+    write_in_place(file, bytes)
+}
+
+/// Save text. With `expected_version`, a file that changed since that version is
+/// left alone and reported as a conflict.
+pub fn write_text_file_impl(
+    root: &str,
+    path: &str,
+    content: &str,
+    expected_version: Option<&str>,
+) -> Result<WriteResult, String> {
     let root_path = canonical_root(root)?;
     let file_path = resolve_existing(&root_path, path)?;
     let meta = fs::metadata(&file_path).map_err(|err| format!("Cannot read metadata: {err}"))?;
     if !meta.is_file() {
         return Err("Path is not a file".into());
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&file_path)
+    let mut saved = WriteResult {
+        conflict: false,
+        version: content_version(content.as_bytes()),
+        size: content.len() as u64,
+    };
+
+    if let Some(expected) = expected_version {
+        let current = if meta.len() > MAX_TEXT_BYTES {
+            large_version(&meta)
+        } else {
+            let bytes = fs::read(&file_path).map_err(|err| format!("Cannot read file: {err}"))?;
+            content_version(&bytes)
+        };
+        if current == saved.version {
+            return Ok(saved);
+        }
+        if current != expected {
+            return Ok(WriteResult {
+                conflict: true,
+                version: current,
+                size: meta.len(),
+            });
+        }
+    }
+
+    replace_contents(&file_path, &meta, content.as_bytes())
         .map_err(|err| format!("Cannot write file: {err}"))?;
-    file.write_all(content.as_bytes())
-        .map_err(|err| format!("Cannot write file: {err}"))?;
-    file.flush()
-        .map_err(|err| format!("Cannot write file: {err}"))?;
-    Ok(())
+    if saved.size > MAX_TEXT_BYTES {
+        // Report the version later reads and saves will compute for this file.
+        let meta = fs::metadata(&file_path).map_err(|err| format!("Cannot read metadata: {err}"))?;
+        saved.version = large_version(&meta);
+    }
+    Ok(saved)
 }
 
 pub fn create_entry_impl(
@@ -392,43 +567,56 @@ pub fn delete_entry_impl(root: &str, path: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_dir(root: String, dir: String, show_hidden: bool) -> Result<Vec<DirEntry>, String> {
-    list_dir_impl(&root, &dir, show_hidden)
+pub async fn list_dir(root: String, dir: String, show_hidden: bool) -> Result<Vec<DirEntry>, String> {
+    blocking(move || list_dir_impl(&root, &dir, show_hidden)).await
 }
 
 #[tauri::command]
-pub fn read_text_file(root: String, path: String) -> Result<FileReadResult, String> {
-    read_text_file_impl(&root, &path)
+pub async fn read_text_file(root: String, path: String) -> Result<FileReadResult, String> {
+    blocking(move || {
+        let _guard = FILE_IO.read().unwrap_or_else(|err| err.into_inner());
+        read_text_file_impl(&root, &path)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_binary_base64(root: String, path: String) -> Result<BinaryReadResult, String> {
-    read_binary_base64_impl(&root, &path)
+pub async fn read_binary_base64(root: String, path: String) -> Result<BinaryReadResult, String> {
+    blocking(move || read_binary_base64_impl(&root, &path)).await
 }
 
 #[tauri::command]
-pub fn write_text_file(root: String, path: String, content: String) -> Result<(), String> {
-    write_text_file_impl(&root, &path, &content)
+pub async fn write_text_file(
+    root: String,
+    path: String,
+    content: String,
+    expected_version: Option<String>,
+) -> Result<WriteResult, String> {
+    blocking(move || {
+        let _guard = FILE_IO.write().unwrap_or_else(|err| err.into_inner());
+        write_text_file_impl(&root, &path, &content, expected_version.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_entry(
+pub async fn create_entry(
     root: String,
     parent_dir: String,
     name: String,
     is_dir: bool,
 ) -> Result<DirEntry, String> {
-    create_entry_impl(&root, &parent_dir, &name, is_dir)
+    blocking(move || create_entry_impl(&root, &parent_dir, &name, is_dir)).await
 }
 
 #[tauri::command]
-pub fn rename_entry(root: String, old_path: String, new_name: String) -> Result<DirEntry, String> {
-    rename_entry_impl(&root, &old_path, &new_name)
+pub async fn rename_entry(root: String, old_path: String, new_name: String) -> Result<DirEntry, String> {
+    blocking(move || rename_entry_impl(&root, &old_path, &new_name)).await
 }
 
 #[tauri::command]
-pub fn delete_entry(root: String, path: String) -> Result<(), String> {
-    delete_entry_impl(&root, &path)
+pub async fn delete_entry(root: String, path: String) -> Result<(), String> {
+    blocking(move || delete_entry_impl(&root, &path)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +673,7 @@ mod tests {
         assert!(list_dir_impl(&root, &format!("{root}/../"), false).is_err());
         assert!(read_text_file_impl(&root, &format!("{root}/../secret.txt")).is_err());
         assert!(read_text_file_impl(&root, &secret.to_string_lossy()).is_err());
-        assert!(write_text_file_impl(&root, &format!("{root}/../secret.txt"), "pwned").is_err());
+        assert!(write_text_file_impl(&root, &format!("{root}/../secret.txt"), "pwned", None).is_err());
         assert!(delete_entry_impl(&root, &secret.to_string_lossy()).is_err());
         assert!(create_entry_impl(&root, &root, "../escaped.txt", false).is_err());
         assert!(rename_entry_impl(&root, &format!("{root}/ok.txt"), "../moved.txt").is_err());
@@ -507,7 +695,7 @@ mod tests {
 
         assert!(read_text_file_impl(&root, &format!("{root}/link.txt")).is_err());
         assert!(list_dir_impl(&root, &format!("{root}/escape"), false).is_err());
-        assert!(write_text_file_impl(&root, &format!("{root}/link.txt"), "pwned").is_err());
+        assert!(write_text_file_impl(&root, &format!("{root}/link.txt"), "pwned", None).is_err());
         assert_eq!(fs::read(outer.path().join("secret.txt")).unwrap(), b"secret");
 
         // Listing never presents an external symlink as a directory.
@@ -555,7 +743,7 @@ mod tests {
         assert_eq!(file.extension.as_deref(), Some("md"));
         assert!(create_entry_impl(&root, &folder.path, "draft.md", false).is_err());
 
-        write_text_file_impl(&root, &file.path, "# Hello").unwrap();
+        write_text_file_impl(&root, &file.path, "# Hello", None).unwrap();
         let read = read_text_file_impl(&root, &file.path).unwrap();
         assert_eq!(read.content, "# Hello");
 
@@ -570,6 +758,122 @@ mod tests {
         delete_entry_impl(&root, &folder.path).unwrap();
         assert!(!Path::new(&folder.path).exists());
         assert!(delete_entry_impl(&root, &root).is_err());
+    }
+
+    fn assert_no_temp_files(dir: &Path) {
+        let leftovers = fs::read_dir(dir)
+            .unwrap()
+            .filter(|item| is_temp_file_name(&item.as_ref().unwrap().file_name().to_string_lossy()))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn saving_detects_changes_made_since_the_file_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", b"base");
+        let root = root_str(&dir);
+        let on_disk = || fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        let save = |text: &str, expected: Option<&str>| {
+            write_text_file_impl(&root, "a.txt", text, expected).unwrap()
+        };
+        let base = read_text_file_impl(&root, "a.txt").unwrap().version;
+
+        // A save returns the version the next save should expect.
+        let first = save("mine", Some(&base));
+        assert!(!first.conflict);
+        assert_eq!(first.size, 4);
+        assert_eq!(read_text_file_impl(&root, "a.txt").unwrap().version, first.version);
+
+        // Rewriting identical bytes changes the mtime but is not a conflict.
+        write(dir.path(), "a.txt", b"mine");
+        let second = save("mine 2", Some(&first.version));
+        assert!(!second.conflict);
+
+        write(dir.path(), "a.txt", b"theirs");
+        let conflict = save("mine 3", Some(&second.version));
+        assert!(conflict.conflict);
+        assert_eq!(on_disk(), "theirs");
+
+        // Confirming only covers the version the user was told about.
+        write(dir.path(), "a.txt", b"theirs again");
+        assert!(save("mine 3", Some(&conflict.version)).conflict);
+        assert_eq!(on_disk(), "theirs again");
+
+        // Both sides made the same edit.
+        assert!(!save("theirs again", Some(&base)).conflict);
+        // No expectation means an unconditional write.
+        assert!(!save("forced", None).conflict);
+        assert_eq!(on_disk(), "forced");
+
+        // A file that outgrew the editor limit is a conflict too.
+        let file = OpenOptions::new().write(true).open(dir.path().join("a.txt")).unwrap();
+        file.set_len(MAX_TEXT_BYTES + 1).unwrap();
+        let large = save("mine 4", Some(&base));
+        assert!(large.conflict);
+        assert!(!save("mine 4", Some(&large.version)).conflict);
+        assert_eq!(on_disk(), "mine 4");
+
+        // Growing past the limit by editing must not conflict with itself.
+        let huge = "x".repeat(MAX_TEXT_BYTES as usize + 1);
+        let grown = save(&huge, None);
+        assert_eq!(read_text_file_impl(&root, "a.txt").unwrap().version, grown.version);
+        assert!(!save(&format!("{huge}y"), Some(&grown.version)).conflict);
+        assert_no_temp_files(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_replace_the_file_and_keep_its_attributes() {
+        use std::io::Read;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_str(&dir);
+        let path = |name: &str| dir.path().join(name);
+        let mode = |name: &str| fs::metadata(path(name)).unwrap().permissions().mode() & 0o777;
+        let chmod = |name: &str, bits: u32| {
+            fs::set_permissions(path(name), fs::Permissions::from_mode(bits)).unwrap()
+        };
+        let save = |name: &str, text: &str| write_text_file_impl(&root, name, text, None);
+
+        // The old inode is never modified, so a crash cannot leave half a file.
+        write(dir.path(), "run.sh", b"old contents");
+        chmod("run.sh", 0o750);
+        let mut old = File::open(path("run.sh")).unwrap();
+        save("run.sh", "new").unwrap();
+        let mut seen = String::new();
+        old.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old contents");
+        assert_eq!(fs::read_to_string(path("run.sh")).unwrap(), "new");
+        assert_eq!(mode("run.sh"), 0o750);
+
+        // Symlinks stay links; hard links keep sharing their contents.
+        symlink(path("run.sh"), path("link.sh")).unwrap();
+        save("link.sh", "via link").unwrap();
+        assert!(fs::symlink_metadata(path("link.sh")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(path("run.sh")).unwrap(), "via link");
+        fs::hard_link(path("run.sh"), path("hard.sh")).unwrap();
+        save("hard.sh", "both").unwrap();
+        assert_eq!(fs::read_to_string(path("run.sh")).unwrap(), "both");
+        assert_eq!(fs::metadata(path("run.sh")).unwrap().nlink(), 2);
+
+        // Permission checks do not apply to root.
+        if fs::metadata(dir.path()).unwrap().uid() != 0 {
+            write(dir.path(), "locked.txt", b"keep");
+            chmod("locked.txt", 0o444);
+            assert!(save("locked.txt", "x").is_err());
+            assert_eq!(fs::read_to_string(path("locked.txt")).unwrap(), "keep");
+
+            // A writable file in a read-only folder can still be saved, in place.
+            write(dir.path(), "ro/file.txt", b"a longer original");
+            chmod("ro", 0o555);
+            let saved = save("ro/file.txt", "short");
+            chmod("ro", 0o755);
+            saved.unwrap();
+            assert_eq!(fs::read_to_string(path("ro/file.txt")).unwrap(), "short");
+            assert_no_temp_files(&path("ro"));
+        }
+        assert_no_temp_files(dir.path());
     }
 
     #[test]

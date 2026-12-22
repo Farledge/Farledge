@@ -18,6 +18,16 @@ export interface FileReadResult {
   modifiedMs: number | null
   binary: boolean
   tooLarge: boolean
+  /** Fingerprint of the file on disk, to pass to `writeTextFile`. */
+  version: string
+}
+
+export interface WriteResult {
+  /** The file no longer matches the expected version; nothing was written. */
+  conflict: boolean
+  /** Version now on disk (after the write, or the conflicting one). */
+  version: string
+  size: number
 }
 
 export interface BinaryReadResult {
@@ -49,8 +59,14 @@ export function readBinaryBase64(root: string, path: string): Promise<BinaryRead
   return invoke<BinaryReadResult>('read_binary_base64', { root, path })
 }
 
-export function writeTextFile(root: string, path: string, content: string): Promise<void> {
-  return invoke<void>('write_text_file', { root, path, content })
+/** Save text; with `expectedVersion`, refuses to replace a file that changed since. */
+export function writeTextFile(
+  root: string,
+  path: string,
+  content: string,
+  expectedVersion: string | null,
+): Promise<WriteResult> {
+  return invoke<WriteResult>('write_text_file', { root, path, content, expectedVersion })
 }
 
 export function createEntry(

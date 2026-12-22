@@ -86,7 +86,9 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
     baselineRef.current = tab.content
     const view = viewRef.current
     if (!view) return
-    const dirty = view.state.doc.toString() !== tab.content
+    const text = view.state.doc.toString()
+    const dirty = text !== tab.content
+    if (dirty) ctx.tabs.setDraft(tab.id, text)
     ctx.tabs.setDirty(tab.id, dirty)
   }, [tab.content, tab.id, ctx])
 

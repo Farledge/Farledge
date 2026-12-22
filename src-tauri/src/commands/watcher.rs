@@ -11,9 +11,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager};
+
+use super::blocking;
+use super::fs::is_temp_file_name;
 
 pub const FS_CHANGED_EVENT: &str = "farledge://fs-changed";
 const DEBOUNCE: Duration = Duration::from_millis(140);
@@ -59,6 +62,13 @@ impl Drop for WatcherState {
     }
 }
 
+/// Access events only say a file was opened or closed. inotify reports them for
+/// our own reads (`git status`, `list_dir`, opening a tab), so forwarding them
+/// would make every refresh trigger the next one.
+fn is_change(kind: &EventKind) -> bool {
+    !matches!(kind, EventKind::Access(_))
+}
+
 /// Noise directories we never need to report to the UI.
 fn is_ignored_relative(relative: &Path) -> bool {
     let parts: Vec<String> = relative
@@ -81,7 +91,9 @@ fn is_ignored_relative(relative: &Path) -> bool {
             return true;
         }
     }
-    matches!(parts.last().map(String::as_str), Some(".ds_store"))
+    parts
+        .last()
+        .is_some_and(|name| name == ".ds_store" || is_temp_file_name(name))
 }
 
 fn is_relevant(root: &Path, path: &Path) -> bool {
@@ -128,7 +140,10 @@ where
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let stop = Arc::new(AtomicBool::new(false));
     let watcher = RecommendedWatcher::new(
-        move |result| {
+        move |result: notify::Result<Event>| {
+            if matches!(&result, Ok(event) if !is_change(&event.kind)) {
+                return;
+            }
             let _ = tx.send(result);
         },
         Config::default(),
@@ -288,22 +303,29 @@ pub fn cleanup_window_watchers(state: &WatcherState, window_label: &str) {
 }
 
 #[tauri::command]
-pub fn watch_project(
+pub async fn watch_project(
     app: AppHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, WatcherState>,
     root: String,
 ) -> Result<String, String> {
-    watch_project_impl(&app, &state, &root, window.label())
+    blocking(move || {
+        let state = app.state::<WatcherState>();
+        let watched = watch_project_impl(&app, &state, &root, window.label())?;
+        // The window may have been destroyed (and cleaned up) before we attached.
+        if app.get_webview_window(window.label()).is_none() {
+            unwatch_project_impl(&state, &root, window.label())?;
+        }
+        Ok(watched)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn unwatch_project(
-    window: tauri::WebviewWindow,
-    state: State<'_, WatcherState>,
-    root: String,
-) -> Result<(), String> {
-    unwatch_project_impl(&state, &root, window.label())
+pub async fn unwatch_project(window: tauri::WebviewWindow, root: String) -> Result<(), String> {
+    blocking(move || {
+        unwatch_project_impl(&window.state::<WatcherState>(), &root, window.label())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -317,10 +339,40 @@ mod tests {
         assert!(is_ignored_relative(Path::new("dist/assets/index.js")));
         assert!(is_ignored_relative(Path::new(".git/objects/ab/cdef")));
         assert!(is_ignored_relative(Path::new(".DS_Store")));
+        assert!(is_ignored_relative(Path::new("src/.farledge-12-1.tmp")));
 
         assert!(!is_ignored_relative(Path::new("src/App.tsx")));
         assert!(!is_ignored_relative(Path::new(".git/HEAD")));
         assert!(!is_ignored_relative(Path::new("README.md")));
+    }
+
+    #[test]
+    fn reading_files_is_not_reported_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let state = WatcherState::default();
+        let (tx, rx) = mpsc::channel();
+        watch_project_impl_with(
+            move |payload| {
+                let _ = tx.send(payload.paths);
+            },
+            &state,
+            &root.to_string_lossy(),
+            "win-a",
+        )
+        .unwrap();
+        // Drain events some backends replay for the setup above.
+        while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+
+        std::fs::read(&file).unwrap();
+        let _ = std::fs::read_dir(&root).unwrap().count();
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err());
+
+        std::fs::write(&file, "two").unwrap();
+        let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(paths.contains(&file.to_string_lossy().into_owned()));
     }
 
     #[test]
