@@ -1,0 +1,453 @@
+import { Service, type Context, type Disposable, type Fiber } from 'cordis'
+import type { FsChangedPayload } from '../ipc/fs'
+import {
+  canonicalizeRoot,
+  createWindow,
+  listenFsChanged,
+  unwatchProject,
+  watchProject,
+} from '../ipc/fs'
+import { basename, stripTrailingSep } from '../../lib/path'
+import { SnapshotNotifier } from '../store'
+
+export interface RecentProject {
+  root: string
+  name: string
+  lastOpenedAt: number
+}
+
+export interface OpenProject {
+  root: string
+  name: string
+  openedAt: number
+}
+
+export interface WorkspaceSnapshot {
+  openProjects: OpenProject[]
+  activeRoot: string | null
+  recent: RecentProject[]
+  watcherErrors: Record<string, string>
+}
+
+const RECENT_KEY = 'farledge.recentProjects.v1'
+const MAX_RECENT = 12
+
+function displayName(root: string): string {
+  return basename(root) || stripTrailingSep(root) || root
+}
+
+function loadRecent(): RecentProject[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(RECENT_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter(
+        (item): item is RecentProject =>
+          !!item &&
+          typeof item === 'object' &&
+          typeof (item as RecentProject).root === 'string' &&
+          typeof (item as RecentProject).name === 'string',
+      )
+      .map((item) => ({
+        root: item.root,
+        name: item.name,
+        lastOpenedAt: typeof item.lastOpenedAt === 'number' ? item.lastOpenedAt : 0,
+      }))
+      .slice(0, MAX_RECENT)
+  } catch {
+    return []
+  }
+}
+
+function persistRecent(recent: RecentProject[]): void {
+  try {
+    globalThis.localStorage?.setItem(RECENT_KEY, JSON.stringify(recent))
+  } catch {
+    // Storage may be unavailable (private mode); recent projects are best-effort.
+  }
+}
+
+interface ProjectScopeConfig {
+  root: string
+  onFileChange: (payload: FsChangedPayload) => void
+  onWatcherError: (message: string) => void
+}
+
+/**
+ * Disposable per-project Cordis scope. Everything it starts (the Rust watcher
+ * and the Tauri event subscription) is owned by `ctx.effect` and torn down
+ * automatically when its fiber is disposed (project close or window unload).
+ */
+const projectScope = {
+  name: 'farledge/project-scope',
+  apply(ctx: Context, config: ProjectScopeConfig) {
+    const { root, onFileChange, onWatcherError } = config
+    ctx.effect(() => {
+      let disposed = false
+      let unlisten: (() => void) | undefined
+      let watching = false
+
+      const start = async () => {
+        if (disposed) return
+        try {
+          await watchProject(root)
+          watching = true
+        } catch (error) {
+          if (!disposed) onWatcherError(`File watcher unavailable: ${String(error)}`)
+        }
+        if (disposed) {
+          if (watching) await unwatchProject(root).catch(() => undefined)
+          return
+        }
+        try {
+          const off = await listenFsChanged((payload) => {
+            if (payload.root === root) onFileChange(payload)
+          })
+          if (disposed) off()
+          else unlisten = off
+        } catch (error) {
+          console.error('[farledge] failed to subscribe to fs-changed', error)
+        }
+      }
+
+      void start()
+
+      return async () => {
+        disposed = true
+        unlisten?.()
+        unlisten = undefined
+        if (watching) {
+          watching = false
+          try {
+            await unwatchProject(root)
+          } catch (error) {
+            console.error('[farledge] failed to stop watcher', error)
+          }
+        }
+      }
+    }, `project-watch(${root})`)
+  },
+}
+
+export class WorkspaceService extends Service {
+  private readonly host: Context
+  private openProjects: OpenProject[] = []
+  private activeRoot: string | null = null
+  private recent: RecentProject[]
+  private watcherErrors: Record<string, string> = {}
+  private readonly projectFibers = new Map<string, Fiber>()
+  private readonly openingInputs = new Map<string, Promise<void>>()
+  private snapshot: WorkspaceSnapshot
+
+  private readonly notifier = new SnapshotNotifier('workspace')
+  private readonly activeListeners = new Set<(root: string | null) => void>()
+  private readonly openListeners = new Set<(root: string) => void>()
+  private readonly closeListeners = new Set<(root: string) => void>()
+  private readonly changeListeners = new Set<(payload: FsChangedPayload) => void>()
+
+  constructor(ctx: Context) {
+    super(ctx, 'workspace')
+    this.host = ctx
+    this.recent = loadRecent()
+    this.snapshot = { openProjects: [], activeRoot: null, recent: this.recent, watcherErrors: {} }
+
+    this.host.effect(
+      () => () => {
+        const fibers = [...this.projectFibers.values()]
+        this.projectFibers.clear()
+        for (const fiber of fibers) {
+          void fiber.dispose().catch(() => undefined)
+        }
+      },
+      'workspace:teardown-projects',
+    )
+
+    // Keep recent projects reasonably in sync between multiple windows.
+    this.host.effect(() => {
+      if (typeof window === 'undefined') return () => undefined
+      const onStorage = (event: StorageEvent) => {
+        if (event.key !== RECENT_KEY) return
+        const next = loadRecent()
+        if (JSON.stringify(next) === JSON.stringify(this.recent)) return
+        this.recent = next
+        this.commit()
+      }
+      window.addEventListener('storage', onStorage)
+      return () => window.removeEventListener('storage', onStorage)
+    }, 'workspace:recent-storage-sync')
+  }
+
+  // ---- reactive state -----------------------------------------------------
+
+  subscribe = (listener: () => void): (() => void) => this.notifier.subscribe(listener)
+
+  getSnapshot = (): WorkspaceSnapshot => this.snapshot
+
+  private commit(): void {
+    this.snapshot = {
+      openProjects: this.openProjects,
+      activeRoot: this.activeRoot,
+      recent: this.recent,
+      watcherErrors: this.watcherErrors,
+    }
+    this.notifier.emit()
+  }
+
+  // ---- project lifecycle --------------------------------------------------
+
+  async openProject(rootInput: string): Promise<void> {
+    const key = stripTrailingSep(rootInput)
+    const inflight = this.openingInputs.get(key)
+    if (inflight) {
+      await inflight
+      return
+    }
+    const task = this.openProjectInternal(rootInput)
+    this.openingInputs.set(key, task)
+    try {
+      await task
+    } finally {
+      if (this.openingInputs.get(key) === task) this.openingInputs.delete(key)
+    }
+  }
+
+  private async openProjectInternal(rootInput: string): Promise<void> {
+    let root = rootInput
+    try {
+      root = await canonicalizeRoot(rootInput)
+    } catch {
+      root = stripTrailingSep(rootInput)
+    }
+
+    const existing = this.openProjects.find((project) => project.root === root)
+    if (existing) {
+      this.rememberRecent(root)
+      if (this.activeRoot !== root) {
+        this.activeRoot = root
+        this.commit()
+        this.emitActiveChange(root)
+      } else {
+        this.commit()
+      }
+      return
+    }
+
+    const opening: OpenProject = {
+      root,
+      name: displayName(root),
+      openedAt: Date.now(),
+    }
+    this.openProjects = [...this.openProjects, opening]
+    this.activeRoot = root
+    this.rememberRecent(root)
+
+    const fiber = this.host.plugin(projectScope, {
+      root,
+      onFileChange: (payload) => this.notifyChange(payload),
+      onWatcherError: (message) => this.setWatcherError(root, message),
+    })
+    this.projectFibers.set(root, fiber)
+    void fiber.settle().then((settled) => {
+      if (settled.state === 'FAILED') {
+        console.error('[farledge] project scope failed', root, settled.reason)
+      }
+    })
+
+    this.commit()
+    this.emitProjectOpen(root)
+    this.emitActiveChange(root)
+  }
+
+  /** Activate an already-open project instantly. No other project is touched. */
+  switchProject(root: string): void {
+    if (this.activeRoot === root) return
+    if (!this.openProjects.some((project) => project.root === root)) return
+    this.activeRoot = root
+    this.commit()
+    this.emitActiveChange(root)
+  }
+
+  async closeProject(root?: string): Promise<void> {
+    const target = root ?? this.activeRoot
+    if (!target) return
+    const index = this.openProjects.findIndex((project) => project.root === target)
+    if (index < 0) {
+      if (this.activeRoot === target) {
+        this.activeRoot = null
+        this.commit()
+        this.emitActiveChange(null)
+      }
+      return
+    }
+
+    const wasActive = this.activeRoot === target
+    this.openProjects = this.openProjects.filter((project) => project.root !== target)
+    if (this.watcherErrors[target] !== undefined) {
+      const nextErrors = { ...this.watcherErrors }
+      delete nextErrors[target]
+      this.watcherErrors = nextErrors
+    }
+    if (wasActive) {
+      const next =
+        this.openProjects[Math.min(index, this.openProjects.length - 1)] ??
+        this.openProjects[this.openProjects.length - 1] ??
+        null
+      this.activeRoot = next ? next.root : null
+    }
+
+    const fiber = this.projectFibers.get(target)
+    this.projectFibers.delete(target)
+
+    this.commit()
+    this.emitProjectClose(target)
+    if (wasActive) this.emitActiveChange(this.activeRoot)
+
+    if (fiber) {
+      try {
+        await fiber.dispose()
+      } catch (error) {
+        console.error('[farledge] failed to dispose project scope', target, error)
+      }
+    }
+  }
+
+  /** Dispose every open project (used for best-effort cleanup on window unload). */
+  async closeAllProjects(): Promise<void> {
+    const roots = this.openProjects.map((project) => project.root)
+    if (roots.length === 0 && this.projectFibers.size === 0) return
+    const fibers = [...this.projectFibers.values()]
+    this.projectFibers.clear()
+    this.openProjects = []
+    this.activeRoot = null
+    this.watcherErrors = {}
+    this.commit()
+    for (const root of roots) this.emitProjectClose(root)
+    this.emitActiveChange(null)
+    await Promise.all(
+      fibers.map(async (fiber) => {
+        try {
+          await fiber.dispose()
+        } catch (error) {
+          console.error('[farledge] failed to dispose project scope', error)
+        }
+      }),
+    )
+  }
+
+  /** Open a brand-new native window (optionally seeded with a project). */
+  openInNewWindow(root?: string): Promise<string> {
+    return createWindow(root ?? null)
+  }
+
+  private rememberRecent(root: string): void {
+    const entry: RecentProject = {
+      root,
+      name: displayName(root),
+      lastOpenedAt: Date.now(),
+    }
+    this.recent = [entry, ...this.recent.filter((item) => item.root !== root)].slice(
+      0,
+      MAX_RECENT,
+    )
+    persistRecent(this.recent)
+  }
+
+  /** Re-read recent projects from storage (called when the empty state appears). */
+  refreshRecent(): void {
+    const next = loadRecent()
+    if (JSON.stringify(next) === JSON.stringify(this.recent)) return
+    this.recent = next
+    this.commit()
+  }
+
+  removeRecent(root: string): void {
+    const next = this.recent.filter((item) => item.root !== root)
+    if (next.length === this.recent.length) return
+    this.recent = next
+    persistRecent(this.recent)
+    this.commit()
+  }
+
+  // ---- lightweight subscriptions for plugins ------------------------------
+
+  /** Active project changed (open / switch / close). */
+  onActiveChange(listener: (root: string | null) => void): Disposable {
+    this.activeListeners.add(listener)
+    return () => {
+      this.activeListeners.delete(listener)
+    }
+  }
+
+  /** A new project scope was opened in this window. */
+  onProjectOpen(listener: (root: string) => void): Disposable {
+    this.openListeners.add(listener)
+    return () => {
+      this.openListeners.delete(listener)
+    }
+  }
+
+  /** A project was closed: services clean up ONLY this project's state. */
+  onProjectClose(listener: (root: string) => void): Disposable {
+    this.closeListeners.add(listener)
+    return () => {
+      this.closeListeners.delete(listener)
+    }
+  }
+
+  /** Debounced filesystem change batches; payload.root identifies the project. */
+  onChange(listener: (payload: FsChangedPayload) => void): Disposable {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  /** Called from a project scope when the Rust watcher reports changes. */
+  notifyChange(payload: FsChangedPayload): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener(payload)
+      } catch (error) {
+        console.error('[farledge] change listener failed', error)
+      }
+    }
+  }
+
+  private emitActiveChange(root: string | null): void {
+    for (const listener of [...this.activeListeners]) {
+      try {
+        listener(root)
+      } catch (error) {
+        console.error('[farledge] active listener failed', error)
+      }
+    }
+  }
+
+  private emitProjectOpen(root: string): void {
+    for (const listener of [...this.openListeners]) {
+      try {
+        listener(root)
+      } catch (error) {
+        console.error('[farledge] project open listener failed', error)
+      }
+    }
+  }
+
+  private emitProjectClose(root: string): void {
+    for (const listener of [...this.closeListeners]) {
+      try {
+        listener(root)
+      } catch (error) {
+        console.error('[farledge] project close listener failed', error)
+      }
+    }
+  }
+
+  private setWatcherError(root: string, message: string): void {
+    if (!this.openProjects.some((project) => project.root === root)) return
+    this.watcherErrors = { ...this.watcherErrors, [root]: message }
+    this.commit()
+  }
+}

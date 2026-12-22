@@ -1,0 +1,89 @@
+import type { Context } from 'cordis'
+import { confirmAction } from './dialog'
+import { pickFolder } from './ipc/fs'
+
+/** Register shell-level commands (open folder, windows, save, close tab, toggle mode). */
+export function registerCoreCommands(ctx: Context): void {
+  ctx.commands.register({
+    id: 'workspace.openFolder',
+    title: 'Open Folder…',
+    shortcut: 'Mod+O',
+    run: async () => {
+      let folder: string | null
+      try {
+        folder = await pickFolder()
+      } catch (error) {
+        console.error('[farledge] folder picker failed', error)
+        return
+      }
+      if (!folder) return
+      // Projects coexist in the same window; no other project's state is discarded.
+      await ctx.workspace.openProject(folder)
+    },
+  })
+
+  ctx.commands.register({
+    id: 'workspace.closeProject',
+    title: 'Close Project',
+    run: async () => {
+      const activeRoot = ctx.workspace.getSnapshot().activeRoot
+      if (!activeRoot) return
+      if (
+        ctx.tabs.hasDirtyTabs(activeRoot) &&
+        !(await confirmAction('Close this project and discard its unsaved changes?', {
+          title: 'Close Project',
+          okLabel: 'Discard & Close',
+        }))
+      ) {
+        return
+      }
+      await ctx.workspace.closeProject(activeRoot)
+    },
+  })
+
+  ctx.commands.register({
+    id: 'workspace.newWindow',
+    title: 'New Window',
+    shortcut: 'Mod+Shift+N',
+    run: async () => {
+      await ctx.workspace.openInNewWindow()
+    },
+  })
+
+  ctx.commands.register({
+    id: 'workspace.openActiveInNewWindow',
+    title: 'Open Project in New Window',
+    run: async () => {
+      const activeRoot = ctx.workspace.getSnapshot().activeRoot
+      if (!activeRoot) return
+      await ctx.workspace.openInNewWindow(activeRoot)
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.saveActive',
+    title: 'Save File',
+    shortcut: 'Mod+S',
+    run: async () => {
+      await ctx.tabs.saveActive()
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.closeActive',
+    title: 'Close Tab',
+    shortcut: 'Mod+W',
+    run: async () => {
+      await ctx.tabs.closeActive()
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.toggleMode',
+    title: 'Toggle Read / Edit',
+    shortcut: 'Mod+E',
+    run: () => {
+      ctx.tabs.toggleActiveMode()
+    },
+  })
+}

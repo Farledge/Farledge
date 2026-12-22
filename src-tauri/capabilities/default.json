@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capabilities for all Farledge windows (main and win-*). Filesystem access stays inside the Rust commands; the webview only gets the folder picker and core IPC/event APIs.",
+  "windows": ["main", "win-*"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-title",
+    "dialog:allow-open",
+    "dialog:allow-message"
+  ]
+}

@@ -155,3 +155,10 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# Tauri / Rust build outputs
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local env / editor files
+.DS_Store

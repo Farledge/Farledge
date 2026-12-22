@@ -1,0 +1,8 @@
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - "@codemirror/view@6.44.4"
+  - "@codemirror/merge@6.13.0"
+overrides:
+  "@codemirror/view": "6.44.4"
+  "@codemirror/state": "6.7.6"
