@@ -471,11 +471,8 @@ export function ExplorerView() {
   const handleRename = async (newName: string): Promise<boolean> => {
     if (!renaming) return false
     const { projectRoot, path: oldPath } = renaming
-    const affectedDirty =
-      activeRoot === projectRoot &&
-      tabs.tabs.some((tab) => tab.dirty && isPathWithin(tab.path, oldPath))
     if (
-      affectedDirty &&
+      ctx.tabs.hasDirtyTabsUnder(oldPath, projectRoot) &&
       !(await confirmAction('Renaming will close open tabs with unsaved changes. Continue?', {
         title: 'Rename',
         okLabel: 'Continue',
@@ -531,11 +528,8 @@ export function ExplorerView() {
       ? `Delete folder "${entry.name}" and everything inside it? This cannot be undone.`
       : `Delete "${entry.name}"? This cannot be undone.`
     if (!(await confirmAction(message, { title: 'Delete', danger: true }))) return
-    const affectedDirty =
-      activeRoot === projectRoot &&
-      tabs.tabs.some((tab) => tab.dirty && isPathWithin(tab.path, entry.path))
     if (
-      affectedDirty &&
+      ctx.tabs.hasDirtyTabsUnder(entry.path, projectRoot) &&
       !(await confirmAction('Open tabs inside this item have unsaved changes. Delete anyway?', {
         title: 'Delete',
         danger: true,

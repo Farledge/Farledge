@@ -299,6 +299,12 @@ export class TabService extends Service {
     return bucket?.tabs.some((tab) => tab.dirty) ?? false
   }
 
+  /** Unsaved tabs at or below `pathPrefix`, in any open project (not just the active one). */
+  hasDirtyTabsUnder(pathPrefix: string, root: string): boolean {
+    const bucket = this.buckets.get(root)
+    return bucket?.tabs.some((tab) => tab.dirty && isPathWithin(tab.path, pathPrefix)) ?? false
+  }
+
   getDirtyCount(root?: string): number {
     const target = root ?? this.activeRoot
     const bucket = target ? this.buckets.get(target) : undefined

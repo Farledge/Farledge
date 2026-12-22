@@ -7,6 +7,7 @@ import { EditorView, keymap } from '@codemirror/view'
 import type { Tab } from '../../core/services/tabs'
 import { farledgeEditorExtensions } from './editorTheme'
 import { loadLanguageExtension } from './languages'
+import { detectLineEnding, withLineEnding, type LineEnding } from './lineEndings'
 
 export interface CodeEditorProps {
   ctx: Context
@@ -26,7 +27,13 @@ export interface CodeEditorProps {
 export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = false }: CodeEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
-  const baselineRef = useRef<string>(tab.content ?? initialContent)
+  /**
+   * CodeMirror drops the original line breaks, so text read back from it is
+   * joined with the file's own ending. The baseline uses the same ending, which
+   * keeps an untouched file with mixed endings from looking edited.
+   */
+  const lineEndingRef = useRef<LineEnding>('\n')
+  const baselineRef = useRef<string>('')
   const [languageReady, setLanguageReady] = useState(false)
 
   // Mount once per tab/mode (parent supplies a key); capture initial props.
@@ -34,7 +41,9 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
     let cancelled = false
     let view: EditorView | null = null
     const startText = ctx.tabs.getDraft(tab.id) ?? initialContent
-    baselineRef.current = tab.content ?? initialContent
+    const baseline = tab.content ?? initialContent
+    lineEndingRef.current = detectLineEnding(baseline) ?? detectLineEnding(startText) ?? '\n'
+    baselineRef.current = withLineEnding(baseline, lineEndingRef.current)
 
     const mount = (language: Extension) => {
       if (cancelled || !containerRef.current) return
@@ -44,7 +53,8 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
         language,
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return
-          const text = update.state.doc.toString()
+          const { doc } = update.state
+          const text = doc.sliceString(0, doc.length, lineEndingRef.current)
           ctx.tabs.setDraft(tab.id, text)
           const dirty = text !== baselineRef.current
           ctx.tabs.setDirty(tab.id, dirty)
@@ -83,11 +93,14 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
   // When a save updates the baseline, re-evaluate dirty against the live document.
   useEffect(() => {
     if (tab.content === undefined) return
-    baselineRef.current = tab.content
+    // Content without line breaks says nothing about the ending; keep the known one.
+    lineEndingRef.current = detectLineEnding(tab.content) ?? lineEndingRef.current
+    baselineRef.current = withLineEnding(tab.content, lineEndingRef.current)
     const view = viewRef.current
     if (!view) return
-    const text = view.state.doc.toString()
-    const dirty = text !== tab.content
+    const { doc } = view.state
+    const text = doc.sliceString(0, doc.length, lineEndingRef.current)
+    const dirty = text !== baselineRef.current
     if (dirty) ctx.tabs.setDraft(tab.id, text)
     ctx.tabs.setDirty(tab.id, dirty)
   }, [tab.content, tab.id, ctx])
