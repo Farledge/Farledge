@@ -37,9 +37,15 @@ import {
   treeNotifier,
   type DirState,
 } from './treeCache'
+import { buildTreeRows, type CreateTarget, type RenameTarget, type TreeRow } from './treeRows'
+import { VirtualRows } from './VirtualRows'
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
+}
+
+function isInputRow(row: TreeRow): boolean {
+  return row.kind === 'create' || row.kind === 'rename'
 }
 
 interface InlineNameInputProps {
@@ -165,17 +171,14 @@ export function ExplorerView() {
       return false
     }
   })
-  const [creating, setCreating] = useState<{
-    projectRoot: string
-    parentDir: string
-    isDir: boolean
-  } | null>(null)
-  const [renaming, setRenaming] = useState<{ projectRoot: string; path: string } | null>(null)
+  const [creating, setCreating] = useState<CreateTarget | null>(null)
+  const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
   const activeRootRef = useRef<string | null>(activeRoot)
   const showHiddenRef = useRef(showHidden)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
+  // State rather than a ref: the rows inside need it once it is attached.
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 
   activeRootRef.current = activeRoot
   showHiddenRef.current = showHidden
@@ -509,208 +512,173 @@ export function ExplorerView() {
     ctx.tabs.openFile(projectRoot, entry)
   }
 
-  const renderDir = (projectRoot: string, dir: string, depth: number): ReactNode => {
-    const cache = ensureTreeCache(projectRoot)
-    const state = cache.dirs[dir] ?? EMPTY_DIR
-    const isRoot = dir === projectRoot
+  const renderEntry = (
+    projectRoot: string,
+    { entry, depth, open }: Extract<TreeRow, { kind: 'entry' }>,
+  ): ReactNode => {
     const isProjectActive = projectRoot === activeRoot
-    const nodes: ReactNode[] = []
+    const spec = fileIconSpec(entry.name, entry.extension, entry.isDir, open)
+    const Icon = spec.Icon
+    const isActiveFile = isProjectActive && !entry.isDir && entry.path === activeTabPath
+    const openTab =
+      isProjectActive && !entry.isDir
+        ? tabs.tabs.find((tab) => tab.kind === 'file' && tab.path === entry.path)
+        : undefined
+    const badge = isProjectActive && !entry.isDir ? git.badges.get(entry.relativePath) : undefined
 
-    if (creating && creating.projectRoot === projectRoot && creating.parentDir === dir) {
-      nodes.push(
-        <InlineNameInput
-          key={`create:${projectRoot}:${dir}:${creating.isDir ? 'dir' : 'file'}`}
-          depth={depth}
-          kind={creating.isDir ? 'dir' : 'file'}
-          initialValue=""
-          placeholder={creating.isDir ? 'folder-name' : 'file-name'}
-          onSubmit={handleCreate}
-          onCancel={() => setCreating(null)}
-        />,
-      )
-    }
-
-    if (state.error && state.entries.length === 0) {
-      nodes.push(
-        <div
-          key={`error:${dir}`}
-          className="flex items-center justify-between gap-2 py-1 pr-2 text-[11.5px] text-danger/90"
-          style={{ paddingLeft: 10 + depth * 12 + 20 }}
-        >
-          <span className="truncate" title={state.error}>
-            {isRoot ? `Cannot read folder: ${state.error}` : 'Cannot read folder'}
-          </span>
-          <button
-            type="button"
-            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-text"
-            onClick={() => void loadDir(projectRoot, dir)}
-          >
-            Retry
-          </button>
-        </div>,
-      )
-    }
-
-    if (!state.loaded && state.loading) {
-      nodes.push(
-        <div
-          key={`loading:${dir}`}
-          className="py-1 text-[11.5px] text-faint"
-          style={{ paddingLeft: 10 + depth * 12 + 20 }}
-        >
-          Loading…
-        </div>,
-      )
-    } else if (
-      state.loaded &&
-      !state.loading &&
-      state.entries.length === 0 &&
-      !(creating?.projectRoot === projectRoot && creating.parentDir === dir)
-    ) {
-      nodes.push(
-        <div
-          key={`empty:${dir}`}
-          className="py-1 text-[11.5px] text-faint/80 italic"
-          style={{ paddingLeft: 10 + depth * 12 + 20 }}
-        >
-          {isRoot ? 'This folder is empty' : 'Empty'}
-        </div>,
-      )
-    }
-
-    for (const entry of state.entries) {
-      if (renaming && renaming.projectRoot === projectRoot && renaming.path === entry.path) {
-        nodes.push(
-          <InlineNameInput
-            key={`rename:${entry.path}`}
-            depth={depth}
-            kind={entry.isDir ? 'dir' : 'file'}
-            initialValue={entry.name}
-            placeholder={entry.name}
-            onSubmit={handleRename}
-            onCancel={() => setRenaming(null)}
-          />,
-        )
-        continue
-      }
-
-      const open = entry.isDir && cache.expanded.has(entry.path)
-      const spec = fileIconSpec(entry.name, entry.extension, entry.isDir, open)
-      const Icon = spec.Icon
-      const isActiveFile = isProjectActive && !entry.isDir && entry.path === activeTabPath
-      const openTab =
-        isProjectActive && !entry.isDir
-          ? tabs.tabs.find((tab) => tab.kind === 'file' && tab.path === entry.path)
-          : undefined
-      const badge = isProjectActive && !entry.isDir ? git.badges.get(entry.relativePath) : undefined
-
-      nodes.push(
-        <div
-          key={entry.path}
-          role="button"
-          tabIndex={0}
-          title={badge ? `${entry.relativePath} · ${badge.label}` : entry.relativePath}
-          onClick={() => (entry.isDir ? toggleDir(projectRoot, entry) : openFile(projectRoot, entry))}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault()
-              if (entry.isDir) toggleDir(projectRoot, entry)
-              else openFile(projectRoot, entry)
-            }
-          }}
-          className={`group mx-1.5 flex h-[26px] cursor-default items-center gap-1 rounded-md pr-1 text-[12.5px] outline-none transition-colors ${
-            isActiveFile
-              ? 'bg-accent-soft text-text'
-              : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
-          }`}
-          style={{ paddingLeft: 8 + depth * 12 }}
-        >
-          <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-            {entry.isDir && (
-              <ChevronRight
-                size={12}
-                strokeWidth={2}
-                className={`text-faint transition-transform duration-100 ${open ? 'rotate-90' : ''}`}
-              />
-            )}
-          </span>
-          <Icon size={14} strokeWidth={1.7} className={`shrink-0 ${spec.className}`} />
-          <span
-            className={`min-w-0 flex-1 truncate ${
-              badge?.conflicted
-                ? 'text-danger'
-                : badge?.untracked
-                  ? 'text-sky-200/90'
-                  : badge
-                    ? 'text-text'
-                    : ''
-            }`}
-          >
-            {entry.name}
-          </span>
-
-          {openTab?.dirty && (
-            <span
-              className="mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
-              title="Unsaved changes"
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        title={badge ? `${entry.relativePath} · ${badge.label}` : entry.relativePath}
+        onClick={() => (entry.isDir ? toggleDir(projectRoot, entry) : openFile(projectRoot, entry))}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            if (entry.isDir) toggleDir(projectRoot, entry)
+            else openFile(projectRoot, entry)
+          }
+        }}
+        className={`group mx-1.5 flex h-[26px] cursor-default items-center gap-1 rounded-md pr-1 text-[12.5px] outline-none transition-colors ${
+          isActiveFile
+            ? 'bg-accent-soft text-text'
+            : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
+        }`}
+        style={{ paddingLeft: 8 + depth * 12 }}
+      >
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+          {entry.isDir && (
+            <ChevronRight
+              size={12}
+              strokeWidth={2}
+              className={`text-faint transition-transform duration-100 ${open ? 'rotate-90' : ''}`}
             />
           )}
-
-          {badge && (
-            <span className="mr-0.5 flex shrink-0 items-center group-hover:hidden group-focus-within:hidden">
-              <GitBadge code={badge.code} label={badge.label} />
-            </span>
-          )}
-
-          <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
-            <button
-              type="button"
-              title={`Rename ${entry.name}`}
-              className="icon-button h-5 w-5"
-              onClick={(event) => {
-                event.stopPropagation()
-                setCreating(null)
-                setActionError(null)
-                setRenaming({ projectRoot, path: entry.path })
-              }}
-            >
-              <Pencil size={11} />
-            </button>
-            <button
-              type="button"
-              title={`Delete ${entry.name}`}
-              className="icon-button h-5 w-5 hover:bg-danger/15 hover:text-danger"
-              onClick={(event) => {
-                event.stopPropagation()
-                void handleDelete(projectRoot, entry)
-              }}
-            >
-              <Trash2 size={11} />
-            </button>
-          </span>
-        </div>,
-      )
-
-      if (entry.isDir && open) {
-        nodes.push(
-          <div key={`children:${entry.path}`}>{renderDir(projectRoot, entry.path, depth + 1)}</div>,
-        )
-      }
-    }
-
-    if (state.error && state.entries.length > 0) {
-      nodes.push(
-        <div
-          key={`stale-error:${dir}`}
-          className="py-1 pr-2 text-[11px] text-danger/80"
-          style={{ paddingLeft: 10 + depth * 12 + 20 }}
+        </span>
+        <Icon size={14} strokeWidth={1.7} className={`shrink-0 ${spec.className}`} />
+        <span
+          className={`min-w-0 flex-1 truncate ${
+            badge?.conflicted
+              ? 'text-danger'
+              : badge?.untracked
+                ? 'text-sky-200/90'
+                : badge
+                  ? 'text-text'
+                  : ''
+          }`}
         >
-          Refresh failed: {state.error}
-        </div>,
-      )
-    }
+          {entry.name}
+        </span>
 
-    return <>{nodes}</>
+        {openTab?.dirty && (
+          <span
+            className="mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
+            title="Unsaved changes"
+          />
+        )}
+
+        {badge && (
+          <span className="mr-0.5 flex shrink-0 items-center group-hover:hidden group-focus-within:hidden">
+            <GitBadge code={badge.code} label={badge.label} />
+          </span>
+        )}
+
+        <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
+          <button
+            type="button"
+            title={`Rename ${entry.name}`}
+            className="icon-button h-5 w-5"
+            onClick={(event) => {
+              event.stopPropagation()
+              setCreating(null)
+              setActionError(null)
+              setRenaming({ projectRoot, path: entry.path })
+            }}
+          >
+            <Pencil size={11} />
+          </button>
+          <button
+            type="button"
+            title={`Delete ${entry.name}`}
+            className="icon-button h-5 w-5 hover:bg-danger/15 hover:text-danger"
+            onClick={(event) => {
+              event.stopPropagation()
+              void handleDelete(projectRoot, entry)
+            }}
+          >
+            <Trash2 size={11} />
+          </button>
+        </span>
+      </div>
+    )
+  }
+
+  const renderRow = (projectRoot: string, row: TreeRow): ReactNode => {
+    const indent = { paddingLeft: 10 + row.depth * 12 + 20 }
+    switch (row.kind) {
+      case 'entry':
+        return renderEntry(projectRoot, row)
+      case 'create':
+        return (
+          <InlineNameInput
+            depth={row.depth}
+            kind={row.isDir ? 'dir' : 'file'}
+            initialValue=""
+            placeholder={row.isDir ? 'folder-name' : 'file-name'}
+            onSubmit={handleCreate}
+            onCancel={() => setCreating(null)}
+          />
+        )
+      case 'rename':
+        return (
+          <InlineNameInput
+            depth={row.depth}
+            kind={row.entry.isDir ? 'dir' : 'file'}
+            initialValue={row.entry.name}
+            placeholder={row.entry.name}
+            onSubmit={handleRename}
+            onCancel={() => setRenaming(null)}
+          />
+        )
+      case 'loading':
+        return (
+          <div className="flex h-full items-center text-[11.5px] text-faint" style={indent}>
+            Loading…
+          </div>
+        )
+      case 'empty':
+        return (
+          <div className="flex h-full items-center text-[11.5px] text-faint/80 italic" style={indent}>
+            {row.isRoot ? 'This folder is empty' : 'Empty'}
+          </div>
+        )
+      case 'error':
+        return (
+          <div
+            className="flex h-full items-center justify-between gap-2 pr-2 text-[11.5px] text-danger/90"
+            style={indent}
+          >
+            <span className="truncate" title={row.message}>
+              {row.isRoot ? `Cannot read folder: ${row.message}` : 'Cannot read folder'}
+            </span>
+            <button
+              type="button"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-text"
+              onClick={() => void loadDir(projectRoot, row.dir)}
+            >
+              Retry
+            </button>
+          </div>
+        )
+      case 'refreshFailed':
+        return (
+          <div className="flex h-full items-center pr-2 text-[11px] text-danger/80" style={indent}>
+            <span className="truncate" title={row.message}>
+              Refresh failed: {row.message}
+            </span>
+          </div>
+        )
+    }
   }
 
   const activeCache = activeRoot ? projectTrees.get(activeRoot) : undefined
@@ -786,7 +754,7 @@ export function ExplorerView() {
         </div>
       )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1">
+      <div ref={setScroller} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1">
         {openProjects.map((project, index) => {
           const cache = ensureTreeCache(project.root)
           const isActive = project.root === activeRoot
@@ -896,7 +864,16 @@ export function ExplorerView() {
                 </span>
               </div>
 
-              {isExpanded && <div className="pt-0.5 pb-1">{renderDir(project.root, project.root, 1)}</div>}
+              {isExpanded && (
+                <div className="pt-0.5 pb-1">
+                  <VirtualRows
+                    rows={buildTreeRows(cache, project.root, creating, renaming)}
+                    scroller={scroller}
+                    renderRow={(row) => renderRow(project.root, row)}
+                    isPinned={isInputRow}
+                  />
+                </div>
+              )}
             </section>
           )
         })}
