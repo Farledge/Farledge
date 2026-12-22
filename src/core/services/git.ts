@@ -49,13 +49,21 @@ interface ProjectGitBucket {
   logHeadKey: string | null
   changeTimer: number | undefined
   stale: boolean
-  statusSeq: number
+  /** Latest time a pending change-driven refresh may still be postponed to. */
+  changeDeadline: number | null
+  /** The `git status` currently running; never more than one per project. */
+  refreshing: Promise<unknown> | null
+  /** The single follow-up run shared by everyone who asked while one was running. */
+  queued: Promise<void> | null
+  queuedLog: boolean
   logSeq: number
 }
 
 const EMPTY_BADGES: ReadonlyMap<string, GitFileBadge> = new Map()
 const EMPTY_COUNTS: ReadonlyMap<string, number> = new Map()
 const CHANGE_DEBOUNCE_MS = 220
+/** Keep refreshing during long builds instead of waiting for them to go quiet. */
+const CHANGE_MAX_WAIT_MS = 1000
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -128,7 +136,10 @@ function createBucket(root: string): ProjectGitBucket {
     logHeadKey: null,
     changeTimer: undefined,
     stale: false,
-    statusSeq: 0,
+    changeDeadline: null,
+    refreshing: null,
+    queued: null,
+    queuedLog: false,
     logSeq: 0,
   }
 }
@@ -182,7 +193,6 @@ export class GitService extends Service {
         const bucket = this.buckets.get(root)
         if (bucket) {
           this.clearBucketTimer(bucket)
-          bucket.statusSeq += 1
           bucket.logSeq += 1
         }
         this.buckets.delete(root)
@@ -199,7 +209,6 @@ export class GitService extends Service {
         offFiles()
         for (const bucket of this.buckets.values()) {
           this.clearBucketTimer(bucket)
-          bucket.statusSeq += 1
           bucket.logSeq += 1
         }
         this.buckets.clear()
@@ -239,6 +248,7 @@ export class GitService extends Service {
   }
 
   private clearBucketTimer(bucket: ProjectGitBucket): void {
+    bucket.changeDeadline = null
     if (bucket.changeTimer !== undefined) {
       window.clearTimeout(bucket.changeTimer)
       bucket.changeTimer = undefined
@@ -254,24 +264,69 @@ export class GitService extends Service {
       this.clearBucketTimer(bucket)
       return
     }
+    const now = Date.now()
+    const deadline = bucket.changeDeadline ?? now + CHANGE_MAX_WAIT_MS
     this.clearBucketTimer(bucket)
+    bucket.changeDeadline = deadline
     bucket.changeTimer = window.setTimeout(() => {
-      bucket.changeTimer = undefined
+      this.clearBucketTimer(bucket)
       if (this.buckets.get(root) !== bucket) return
       if (this.activeRoot !== root) {
         bucket.stale = true
         return
       }
       void this.refreshBucket(root)
-    }, CHANGE_DEBOUNCE_MS)
+    }, Math.max(0, Math.min(CHANGE_DEBOUNCE_MS, deadline - now)))
   }
 
   // ---- refresh ------------------------------------------------------------
 
-  private async refreshBucket(root: string, includeLog = false): Promise<void> {
+  /**
+   * Resolves once a status read that started after this call is in. Calls made
+   * while one is running share a single follow-up run.
+   */
+  private refreshBucket(root: string, includeLog = false): Promise<void> {
     const bucket = this.buckets.get(root)
-    if (!bucket) return
-    const seq = ++bucket.statusSeq
+    if (!bucket) return Promise.resolve()
+    if (!bucket.refreshing) return this.runRefresh(root, bucket, includeLog)
+    bucket.queuedLog ||= includeLog
+    bucket.queued ??= bucket.refreshing.then(() => {
+      const withLog = bucket.queuedLog
+      bucket.queued = null
+      bucket.queuedLog = false
+      return this.runRefresh(root, bucket, withLog)
+    })
+    return bucket.queued
+  }
+
+  private async runRefresh(
+    root: string,
+    bucket: ProjectGitBucket,
+    includeLog: boolean,
+  ): Promise<void> {
+    if (this.buckets.get(root) !== bucket) return
+    const run = this.refreshStatus(root, bucket, includeLog).catch((reason) => {
+      console.error('[farledge] git refresh failed', reason)
+      return false
+    })
+    bucket.refreshing = run
+    const shouldLoadLog = await run
+    // A queued run takes over the slot itself; clearing it would let another start.
+    if (bucket.refreshing === run && !bucket.queued) bucket.refreshing = null
+    if (shouldLoadLog) {
+      await this.refreshLogBucket(
+        root,
+        bucket.log.length > 0 ? Math.max(40, bucket.log.length) : 40,
+      )
+    }
+  }
+
+  /** Returns whether the log needs reloading as well. */
+  private async refreshStatus(
+    root: string,
+    bucket: ProjectGitBucket,
+    includeLog: boolean,
+  ): Promise<boolean> {
     const previousHeadKey = headKeyOf(bucket.status)
     bucket.loading = true
     this.publishIfActive(root)
@@ -279,13 +334,13 @@ export class GitService extends Service {
     try {
       status = await gitStatus(root)
     } catch (reason) {
-      if (this.buckets.get(root) !== bucket || seq !== bucket.statusSeq) return
+      if (this.buckets.get(root) !== bucket) return false
       bucket.error = errorText(reason)
       bucket.loading = false
       this.publishIfActive(root)
-      return
+      return false
     }
-    if (this.buckets.get(root) !== bucket || seq !== bucket.statusSeq) return
+    if (this.buckets.get(root) !== bucket) return false
 
     bucket.status = status
     bucket.error = null
@@ -293,22 +348,15 @@ export class GitService extends Service {
     bucket.badges = buildBadges(status)
     bucket.loading = false
 
-    const nextHeadKey = headKeyOf(status)
     const shouldLoadLog =
       status.isRepo &&
-      (includeLog || bucket.logHeadKey === null || previousHeadKey !== nextHeadKey)
+      (includeLog || bucket.logHeadKey === null || previousHeadKey !== headKeyOf(status))
     if (!status.isRepo) {
       bucket.log = []
       bucket.logHeadKey = null
     }
     this.publishIfActive(root)
-
-    if (shouldLoadLog) {
-      await this.refreshLogBucket(
-        root,
-        bucket.log.length > 0 ? Math.max(40, bucket.log.length) : 40,
-      )
-    }
+    return shouldLoadLog
   }
 
   private async refreshLogBucket(root: string, limit = 40): Promise<void> {

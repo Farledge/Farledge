@@ -36,6 +36,10 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+function sameDiff(a: GitFileDiff, b: GitFileDiff): boolean {
+  return (Object.keys(b) as (keyof GitFileDiff)[]).every((key) => a[key] === b[key])
+}
+
 export function DiffViewer({ ctx, tab }: ViewerProps) {
   const git = useGit()
   const diffMeta = tab.meta as DiffTabMeta | undefined
@@ -70,7 +74,9 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
     gitDiffFile(tab.root, repoPath, section)
       .then((result) => {
         if (cancelled) return
-        setDiff(result)
+        // Status refreshes often leave this file untouched; keeping the same object
+        // avoids rebuilding the editor and losing the scroll position.
+        setDiff((current) => (current && sameDiff(current, result) ? current : result))
         setLoading(false)
       })
       .catch((reason) => {

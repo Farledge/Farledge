@@ -20,6 +20,8 @@ use super::fs::is_temp_file_name;
 
 pub const FS_CHANGED_EVENT: &str = "farledge://fs-changed";
 const DEBOUNCE: Duration = Duration::from_millis(140);
+/// Upper bound on postponing a batch, so a long build still reports progress.
+const MAX_WAIT: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsChangedPayload {
@@ -163,6 +165,7 @@ where
         .spawn(move || {
             let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
             let mut flush_at: Option<Instant> = None;
+            let mut batch_deadline: Option<Instant> = None;
 
             loop {
                 if thread_stop.load(Ordering::SeqCst) {
@@ -176,14 +179,17 @@ where
                 };
                 match rx.recv_timeout(wait) {
                     Ok(Ok(event)) => {
-                        let mut added = false;
+                        let mut relevant = false;
                         for path in event.paths {
-                            if is_relevant(&thread_root, &path) && pending.insert(path) {
-                                added = true;
+                            if is_relevant(&thread_root, &path) {
+                                pending.insert(path);
+                                relevant = true;
                             }
                         }
-                        if added || !pending.is_empty() {
-                            flush_at = Some(Instant::now() + DEBOUNCE);
+                        if relevant {
+                            let now = Instant::now();
+                            let deadline = *batch_deadline.get_or_insert(now + MAX_WAIT);
+                            flush_at = Some((now + DEBOUNCE).min(deadline));
                         }
                     }
                     Ok(Err(_)) => {}
@@ -206,6 +212,7 @@ where
                             pending.clear();
                         }
                         flush_at = None;
+                        batch_deadline = None;
                     }
                 }
             }
@@ -373,6 +380,32 @@ mod tests {
         std::fs::write(&file, "two").unwrap();
         let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(paths.contains(&file.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn constant_changes_are_still_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = WatcherState::default();
+        let (tx, rx) = mpsc::channel();
+        watch_project_impl_with(
+            move |payload| {
+                let _ = tx.send(payload.paths);
+            },
+            &state,
+            &root.to_string_lossy(),
+            "win-a",
+        )
+        .unwrap();
+
+        // Never quiet for as long as DEBOUNCE.
+        let started = Instant::now();
+        let mut reported = false;
+        while !reported && started.elapsed() < MAX_WAIT * 4 {
+            std::fs::write(root.join("busy.txt"), "x").unwrap();
+            reported = rx.recv_timeout(Duration::from_millis(20)).is_ok();
+        }
+        assert!(reported);
     }
 
     #[test]

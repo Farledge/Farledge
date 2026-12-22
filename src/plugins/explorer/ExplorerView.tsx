@@ -28,41 +28,15 @@ import { dirname } from '../../lib/format'
 import { isPathWithin } from '../../lib/path'
 import { fileIconSpec } from '../../components/FileIcon'
 import { GitBadge } from '../../components/GitBadge'
-
-interface DirState {
-  entries: DirEntry[]
-  loading: boolean
-  error: string | null
-  loaded: boolean
-}
-
-const EMPTY_DIR: DirState = { entries: [], loading: false, error: null, loaded: false }
-
-/** Per-project tree cache kept alive while a project remains open in this window. */
-interface ProjectTreeCache {
-  expanded: Set<string>
-  dirs: Record<string, DirState>
-  selectedDir: string | null
-  tokens: Map<string, number>
-  staleDirs: Set<string>
-}
-
-const projectTrees = new Map<string, ProjectTreeCache>()
-
-function ensureTreeCache(root: string): ProjectTreeCache {
-  let cache = projectTrees.get(root)
-  if (!cache) {
-    cache = {
-      expanded: new Set([root]),
-      dirs: {},
-      selectedDir: root,
-      tokens: new Map(),
-      staleDirs: new Set(),
-    }
-    projectTrees.set(root, cache)
-  }
-  return cache
-}
+import {
+  EMPTY_DIR,
+  ensureTreeCache,
+  markAllStale,
+  projectTrees,
+  takeReloadable,
+  treeNotifier,
+  type DirState,
+} from './treeCache'
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -211,6 +185,7 @@ export function ExplorerView() {
       const cache = ensureTreeCache(projectRoot)
       const token = (cache.tokens.get(dir) ?? 0) + 1
       cache.tokens.set(dir, token)
+      cache.staleDirs.delete(dir)
       const prev = cache.dirs[dir] ?? EMPTY_DIR
       cache.dirs = { ...cache.dirs, [dir]: { ...prev, loading: true, error: null } }
       bump()
@@ -224,6 +199,7 @@ export function ExplorerView() {
           [dir]: { ...current, entries, loading: false, error: null, loaded: true },
         }
         bump()
+        treeNotifier.emit()
       } catch (reason) {
         const live = projectTrees.get(projectRoot)
         if (!live || live.tokens.get(dir) !== token) return
@@ -233,6 +209,7 @@ export function ExplorerView() {
           [dir]: { ...current, loading: false, error: errorText(reason), loaded: true },
         }
         bump()
+        treeNotifier.emit()
       }
     },
     [bump],
@@ -240,15 +217,7 @@ export function ExplorerView() {
 
   const flushStaleForProject = useCallback(
     (projectRoot: string) => {
-      const cache = projectTrees.get(projectRoot)
-      if (!cache || cache.staleDirs.size === 0) return
-      const pending = [...cache.staleDirs]
-      cache.staleDirs.clear()
-      for (const dir of pending) {
-        if (dir === projectRoot || cache.expanded.has(dir)) {
-          void loadDir(projectRoot, dir)
-        }
-      }
+      for (const dir of takeReloadable(projectRoot)) void loadDir(projectRoot, dir)
     },
     [loadDir],
   )
@@ -266,79 +235,27 @@ export function ExplorerView() {
     if (mutated) bump()
   }, [openProjects, loadDir, bump])
 
-  // Flush stale dirs when switching back to a project.
+  // Reload whatever changed: while mounted, and what piled up while another
+  // sidebar was showing.
   useEffect(() => {
-    if (!activeRoot) return
-    const cache = projectTrees.get(activeRoot)
-    if (cache && cache.expanded.has(activeRoot)) {
-      flushStaleForProject(activeRoot)
+    const flushAll = () => {
+      for (const root of [...projectTrees.keys()]) flushStaleForProject(root)
     }
-  }, [activeRoot, flushStaleForProject])
+    flushAll()
+    return treeNotifier.subscribe(flushAll)
+  }, [flushStaleForProject])
 
-  // Refresh affected expanded directories; background/collapsed projects stay lazy.
   useEffect(() => {
-    const pendingByRoot = new Map<string, Set<string>>()
-    const timers = new Map<string, number>()
-
-    const flush = (targetRoot: string) => {
-      timers.delete(targetRoot)
-      const pending = pendingByRoot.get(targetRoot)
-      pendingByRoot.delete(targetRoot)
-      const cache = projectTrees.get(targetRoot)
-      if (!cache || !pending) return
-      const watchedDirs = new Set<string>([targetRoot, ...cache.expanded])
-      const targets = new Set<string>()
-      for (const changed of pending) {
-        const parent = dirname(changed)
-        for (const dir of watchedDirs) {
-          if (changed === dir || parent === dir) targets.add(dir)
-        }
-      }
-      const isActiveAndOpen =
-        activeRootRef.current === targetRoot && cache.expanded.has(targetRoot)
-      for (const dir of targets) {
-        if (dir !== targetRoot && !cache.expanded.has(dir)) continue
-        if (isActiveAndOpen) {
-          void loadDir(targetRoot, dir)
-        } else {
-          cache.staleDirs.add(dir)
-        }
-      }
-    }
-
-    const offChange = ctx.workspace.onChange((payload) => {
-      const targetRoot = payload.root
-      if (!projectTrees.has(targetRoot)) return
-      let pending = pendingByRoot.get(targetRoot)
-      if (!pending) {
-        pending = new Set()
-        pendingByRoot.set(targetRoot, pending)
-      }
-      for (const path of payload.paths) pending.add(path)
-      const previous = timers.get(targetRoot)
-      if (previous !== undefined) window.clearTimeout(previous)
-      timers.set(targetRoot, window.setTimeout(() => flush(targetRoot), 90))
-    })
-
     const offClose = ctx.workspace.onProjectClose((closedRoot) => {
-      projectTrees.delete(closedRoot)
-      const timer = timers.get(closedRoot)
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timers.delete(closedRoot)
-      }
-      pendingByRoot.delete(closedRoot)
       setCreating((current) => (current?.projectRoot === closedRoot ? null : current))
       setRenaming((current) => (current?.projectRoot === closedRoot ? null : current))
       bump()
     })
 
     return () => {
-      offChange()
       offClose()
-      for (const timer of timers.values()) window.clearTimeout(timer)
     }
-  }, [ctx, loadDir, bump])
+  }, [ctx, bump])
 
   if (openProjects.length === 0) {
     return (
@@ -406,12 +323,11 @@ export function ExplorerView() {
     setActionError(null)
     if (!activeRoot) return
     const cache = ensureTreeCache(activeRoot)
-    cache.staleDirs.clear()
+    // Collapsed directories are re-read when they are expanded again.
+    markAllStale(cache)
     const targets = new Set<string>([activeRoot, ...cache.expanded])
     for (const dir of targets) {
-      if (dir === activeRoot || cache.expanded.has(dir)) {
-        void loadDir(activeRoot, dir)
-      }
+      void loadDir(activeRoot, dir)
     }
   }
 
@@ -425,15 +341,8 @@ export function ExplorerView() {
       // ignore storage failures
     }
     for (const [cacheRoot, cache] of projectTrees) {
-      const targets = new Set<string>([cacheRoot, ...cache.expanded])
-      for (const dir of targets) {
-        if (dir !== cacheRoot && !cache.expanded.has(dir)) continue
-        if (cacheRoot === activeRoot) {
-          void loadDir(cacheRoot, dir)
-        } else {
-          cache.staleDirs.add(dir)
-        }
-      }
+      markAllStale(cache)
+      flushStaleForProject(cacheRoot)
     }
   }
 
