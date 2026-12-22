@@ -4,14 +4,17 @@
 //! coalesced on a dedicated thread and emitted to the webview as
 //! `farledge://fs-changed` with `{ root, paths }`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{CreateKind, ModifyKind, RenameMode};
+use notify::{
+    Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -22,6 +25,10 @@ pub const FS_CHANGED_EVENT: &str = "farledge://fs-changed";
 const DEBOUNCE: Duration = Duration::from_millis(140);
 /// Upper bound on postponing a batch, so a long build still reports progress.
 const MAX_WAIT: Duration = Duration::from_millis(1000);
+/// inotify has no recursive mode: every directory takes one of a limited number
+/// of per-user watches. There we attach directories one by one and leave out the
+/// ignored ones. Other platforms cover the whole tree with a single watch.
+const WATCH_EACH_DIR: bool = cfg!(target_os = "linux");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsChangedPayload {
@@ -29,10 +36,16 @@ pub struct FsChangedPayload {
     pub paths: Vec<String>,
 }
 
+enum Message {
+    Event(notify::Result<Event>),
+    /// Only wakes the worker so it notices `stop`.
+    Wake,
+}
+
 struct WatchHandle {
     owners: HashSet<String>,
-    watcher: Option<RecommendedWatcher>,
     stop: Arc<AtomicBool>,
+    wake: mpsc::Sender<Message>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -44,8 +57,8 @@ pub struct WatcherState {
 impl WatcherState {
     fn stop_handle(mut handle: WatchHandle) {
         handle.stop.store(true, Ordering::SeqCst);
-        // Dropping the watcher closes the event channel and unblocks the worker thread.
-        handle.watcher.take();
+        // The worker owns the watcher and drops it on the way out.
+        let _ = handle.wake.send(Message::Wake);
         if let Some(thread) = handle.thread.take() {
             let _ = thread.join();
         }
@@ -105,6 +118,63 @@ fn is_relevant(root: &Path, path: &Path) -> bool {
     }
 }
 
+/// Watch `start` and every directory below it that is not ignored, returning the
+/// directories covered. Symlinks are not followed: their targets are either
+/// watched under their real path or outside the project.
+fn watch_tree(
+    watcher: &mut impl Watcher,
+    root: &Path,
+    start: &Path,
+    stop: &AtomicBool,
+) -> notify::Result<Vec<PathBuf>> {
+    let mut watched = Vec::new();
+    let mut queue = VecDeque::from([start.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Attach before listing, so nothing created in between is missed.
+        if let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            if dir == root || matches!(err.kind, ErrorKind::MaxFilesWatch) {
+                return Err(err);
+            }
+            // Unreadable, or already gone again.
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_relevant(root, &path) {
+                    queue.push_back(path);
+                }
+            }
+        }
+        watched.push(dir);
+    }
+    Ok(watched)
+}
+
+/// Directories that appeared with this event and are not watched yet.
+fn new_directories(root: &Path, event: &Event) -> Vec<PathBuf> {
+    if event.need_rescan() {
+        // Events were dropped, possibly including new directories.
+        return vec![root.to_path_buf()];
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+    ) {
+        return Vec::new();
+    }
+    event
+        .paths
+        .iter()
+        .filter(|path| is_relevant(root, path))
+        .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        .cloned()
+        .collect()
+}
+
 fn canonical_root(root: &str) -> Result<PathBuf, String> {
     let canonical = PathBuf::from(root)
         .canonicalize()
@@ -139,23 +209,26 @@ where
         return Ok(root_string);
     }
 
-    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+    let (tx, rx) = mpsc::channel::<Message>();
+    let wake = tx.clone();
     let stop = Arc::new(AtomicBool::new(false));
-    let watcher = RecommendedWatcher::new(
+    let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
             if matches!(&result, Ok(event) if !is_change(&event.kind)) {
                 return;
             }
-            let _ = tx.send(result);
+            let _ = tx.send(Message::Event(result));
         },
         Config::default(),
     )
     .map_err(|err| format!("Cannot create file watcher: {err}"))?;
 
-    let mut watcher = watcher;
-    watcher
-        .watch(&canonical, RecursiveMode::Recursive)
-        .map_err(|err| format!("Cannot watch project folder: {err}"))?;
+    if WATCH_EACH_DIR {
+        watch_tree(&mut watcher, &canonical, &canonical, &stop).map(|_| ())
+    } else {
+        watcher.watch(&canonical, RecursiveMode::Recursive)
+    }
+    .map_err(|err| format!("Cannot watch project folder: {err}"))?;
 
     let thread_root = canonical.clone();
     let thread_root_string = root_string.clone();
@@ -178,8 +251,23 @@ where
                     None => Duration::from_millis(80),
                 };
                 match rx.recv_timeout(wait) {
-                    Ok(Ok(event)) => {
+                    Ok(Message::Event(Ok(event))) => {
                         let mut relevant = false;
+                        if WATCH_EACH_DIR {
+                            for dir in new_directories(&thread_root, &event) {
+                                match watch_tree(&mut watcher, &thread_root, &dir, &thread_stop) {
+                                    // Their contents may predate the watch.
+                                    Ok(dirs) => {
+                                        pending.extend(dirs);
+                                        relevant = true;
+                                    }
+                                    Err(err) => eprintln!(
+                                        "[farledge] cannot watch {}: {err}",
+                                        dir.display()
+                                    ),
+                                }
+                            }
+                        }
                         for path in event.paths {
                             if is_relevant(&thread_root, &path) {
                                 pending.insert(path);
@@ -192,7 +280,7 @@ where
                             flush_at = Some((now + DEBOUNCE).min(deadline));
                         }
                     }
-                    Ok(Err(_)) => {}
+                    Ok(Message::Event(Err(_)) | Message::Wake) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -225,8 +313,8 @@ where
         canonical,
         WatchHandle {
             owners,
-            watcher: Some(watcher),
             stop,
+            wake,
             thread: Some(worker),
         },
     );
@@ -406,6 +494,68 @@ mod tests {
             reported = rx.recv_timeout(Duration::from_millis(20)).is_ok();
         }
         assert!(reported);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ignored_directories_take_no_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for path in ["src/ui", "node_modules/a/b", "app/target/debug", ".git/objects/ab", ".git/refs"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+        let mut watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+
+        let watched = watch_tree(&mut watcher, &root, &root, &AtomicBool::new(false)).unwrap();
+        let watched: BTreeSet<_> = watched
+            .iter()
+            .map(|path| path.strip_prefix(&root).unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            watched,
+            BTreeSet::from(["", ".git", ".git/refs", "app", "src", "src/ui"])
+        );
+    }
+
+    #[test]
+    fn directories_added_later_are_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = WatcherState::default();
+        let (tx, rx) = mpsc::channel();
+        watch_project_impl_with(
+            move |payload| {
+                let _ = tx.send(payload.paths);
+            },
+            &state,
+            &root.to_string_lossy(),
+            "win-a",
+        )
+        .unwrap();
+        let expect_change = |file: PathBuf| {
+            while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+            std::fs::write(&file, "x").unwrap();
+            let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(paths.contains(&file.to_string_lossy().into_owned()), "{paths:?}");
+        };
+
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        expect_change(root.join("a/b/c/one.txt"));
+
+        std::fs::rename(root.join("a"), root.join("moved")).unwrap();
+        expect_change(root.join("moved/b/c/two.txt"));
+
+        // Same path again after a delete.
+        std::fs::remove_dir_all(root.join("moved")).unwrap();
+        std::fs::create_dir_all(root.join("moved/b")).unwrap();
+        expect_change(root.join("moved/b/three.txt"));
+
+        std::fs::create_dir_all(outside.path().join("in/deep")).unwrap();
+        if std::fs::rename(outside.path().join("in"), root.join("in")).is_ok() {
+            expect_change(root.join("in/deep/four.txt"));
+        }
     }
 
     #[test]
