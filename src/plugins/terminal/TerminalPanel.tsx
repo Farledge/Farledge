@@ -104,8 +104,8 @@ function TerminalSessionView({ session, visible }: TerminalSessionViewProps) {
     termRef.current = term
     fitRef.current = fit
 
-    const detach = ctx.terminal.attachOutput(session.id, (bytes) => {
-      term.write(bytes)
+    const detach = ctx.terminal.attachOutput(session.id, (bytes, done) => {
+      term.write(bytes, done)
     })
 
     const dataSubscription = term.onData((data) => {

@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,10 @@ const READ_CHUNK_SIZE: usize = 16 * 1024;
 const WRITE_CHUNK_SIZE: usize = 4 * 1024;
 /// Input accepted but not yet consumed by the terminal, per session.
 const MAX_QUEUED_INPUT: usize = 16 * 1024 * 1024;
+/// Output sent to the webview but not yet acknowledged, per session. Once reached
+/// we stop reading, the PTY fills up and the program itself is made to wait.
+/// Must stay well above `ACK_BATCH_BYTES` in `terminal.ts`.
+const MAX_UNACKED_OUTPUT: usize = 512 * 1024;
 const KILL_GRACE: Duration = Duration::from_millis(350);
 
 // ---------------------------------------------------------------------------
@@ -143,12 +147,53 @@ pub fn resolve_shell() -> ShellSpec {
 // Session state
 // ---------------------------------------------------------------------------
 
+/// Keeps the reader from outrunning the terminal view.
+#[derive(Default)]
+struct OutputFlow {
+    unacked: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl OutputFlow {
+    fn unacked(&self) -> MutexGuard<'_, usize> {
+        self.unacked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sent(&self, bytes: usize) {
+        *self.unacked() += bytes;
+    }
+
+    fn acknowledge(&self, bytes: usize) {
+        let mut unacked = self.unacked();
+        *unacked = unacked.saturating_sub(bytes);
+        self.changed.notify_all();
+    }
+
+    /// Wait for room to send more; returns early once the session is closing.
+    fn wait_for_room(&self, closing: &AtomicBool) {
+        let _room = self
+            .changed
+            .wait_while(self.unacked(), |unacked| {
+                *unacked >= MAX_UNACKED_OUTPUT && !closing.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn close(&self, closing: &AtomicBool) {
+        // Set under the lock, so a reader about to wait cannot miss it.
+        let _unacked = self.unacked();
+        closing.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+}
+
 struct PtySession {
     owner_window: String,
     cwd: String,
     master: Option<Box<dyn MasterPty + Send>>,
     input_tx: Option<Sender<Vec<u8>>>,
     queued_input: Arc<AtomicUsize>,
+    output_flow: Arc<OutputFlow>,
     /// Tells the reader and writer threads to stop at their next wake-up.
     closing: Arc<AtomicBool>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -204,7 +249,7 @@ fn wait_until(sessions: Vec<PtySession>, deadline: Instant) -> Vec<PtySession> {
 /// or EOF, whichever comes first.
 fn shutdown_sessions(mut sessions: Vec<PtySession>) {
     for session in &mut sessions {
-        session.closing.store(true, Ordering::SeqCst);
+        session.output_flow.close(&session.closing);
         // Ask the shell to hang up (SIGHUP on Unix, TerminateProcess on Windows).
         let _ = session.killer.kill();
         drop(session.input_tx.take());
@@ -248,17 +293,20 @@ fn reader_loop(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn Child + Send + Sync>,
     on_event: Channel<PtyEvent>,
+    output_flow: Arc<OutputFlow>,
     closing: Arc<AtomicBool>,
     done_tx: Sender<()>,
 ) {
     let mut buffer = vec![0u8; READ_CHUNK_SIZE];
     loop {
+        output_flow.wait_for_room(&closing);
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
                 if closing.load(Ordering::SeqCst) {
                     break;
                 }
+                output_flow.sent(count);
                 let data_base64 = STANDARD.encode(&buffer[..count]);
                 if on_event
                     .send(PtyEvent::Output { data_base64 })
@@ -379,10 +427,12 @@ pub fn pty_spawn_impl(
     }
 
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    let output_flow = Arc::new(OutputFlow::default());
+    let reader_flow = output_flow.clone();
     let reader_closing = closing.clone();
     if let Err(err) = thread::Builder::new()
         .name(format!("farledge-pty-{id}"))
-        .spawn(move || reader_loop(reader, child, on_event, reader_closing, done_tx))
+        .spawn(move || reader_loop(reader, child, on_event, reader_flow, reader_closing, done_tx))
     {
         let mut killer = killer;
         let _ = killer.kill();
@@ -395,6 +445,7 @@ pub fn pty_spawn_impl(
         master: Some(pair.master),
         input_tx: Some(input_tx),
         queued_input,
+        output_flow,
         closing,
         killer,
         pid,
@@ -432,6 +483,22 @@ pub fn pty_write_impl(
     input_tx
         .send(data.as_bytes().to_vec())
         .map_err(|_| "Terminal session is closed".to_string())
+}
+
+/// The view has processed `bytes` of output; let the reader send more.
+pub fn pty_ack_impl(
+    state: &PtyState,
+    window_label: &str,
+    id: &str,
+    bytes: usize,
+) -> Result<(), String> {
+    let sessions = lock_sessions(state)?;
+    let session = sessions
+        .get(id)
+        .filter(|session| session.owner_window == window_label)
+        .ok_or_else(|| format!("Terminal session not found: {id}"))?;
+    session.output_flow.acknowledge(bytes);
+    Ok(())
 }
 
 pub fn pty_resize_impl(
@@ -550,6 +617,16 @@ pub fn pty_write(
     data: String,
 ) -> Result<(), String> {
     pty_write_impl(&state, window.label(), &id, &data)
+}
+
+#[tauri::command]
+pub fn pty_ack(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PtyState>,
+    id: String,
+    bytes: usize,
+) -> Result<(), String> {
+    pty_ack_impl(&state, window.label(), &id, bytes)
 }
 
 #[tauri::command]
@@ -818,6 +895,60 @@ mod tests {
         assert!(write(&"x".repeat(MAX_QUEUED_INPUT / 2)).is_err());
         let started = Instant::now();
         pty_kill_impl(&state, "win-a", &spawned.id).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_waits_for_acknowledgement() {
+        const TOTAL: usize = 3_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let state = PtyState::default();
+        let command = format!("head -c {TOTAL} /dev/zero | tr '\\0' x; echo DONE_$((40+2))\n");
+        let received = |rx: &Receiver<serde_json::Value>, quiet: Duration| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while let Ok(value) = rx.recv_timeout(quiet) {
+                if let Some(encoded) = value.get("dataBase64").and_then(|v| v.as_str()) {
+                    bytes.extend(STANDARD.decode(encoded).unwrap());
+                }
+            }
+            bytes
+        };
+
+        let (channel, rx) = collect_channel();
+        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        pty_write_impl(&state, "win-a", &spawned.id, &command).unwrap();
+
+        // Nobody acknowledges: the reader stops at the limit.
+        let mut output = received(&rx, Duration::from_millis(1500));
+        assert!(output.len() >= MAX_UNACKED_OUTPUT, "{}", output.len());
+        assert!(output.len() < MAX_UNACKED_OUTPUT + READ_CHUNK_SIZE, "{}", output.len());
+        assert!(pty_ack_impl(&state, "win-b", &spawned.id, output.len()).is_err());
+
+        // Acknowledging releases the rest, complete.
+        let mut acked = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !output.ends_with(b"DONE_42\r\n") && Instant::now() < deadline {
+            pty_ack_impl(&state, "win-a", &spawned.id, output.len() - acked).unwrap();
+            acked = output.len();
+            output.extend(received(&rx, Duration::from_millis(100)));
+            if String::from_utf8_lossy(&output[output.len().saturating_sub(4096)..])
+                .contains("DONE_42\r\n")
+            {
+                break;
+            }
+        }
+        let printed = output.iter().filter(|byte| **byte == b'x').count();
+        assert!((TOTAL..TOTAL + 100).contains(&printed), "{printed}");
+
+        // Closing a session that is stuck waiting stays prompt.
+        let (channel, rx) = collect_channel();
+        let stuck = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        pty_write_impl(&state, "win-a", &stuck.id, &command).unwrap();
+        assert!(received(&rx, Duration::from_millis(1500)).len() >= MAX_UNACKED_OUTPUT);
+        let started = Instant::now();
+        pty_kill_impl(&state, "win-a", &stuck.id).unwrap();
         assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     }
 

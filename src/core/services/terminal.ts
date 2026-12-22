@@ -1,5 +1,5 @@
 import { Service, type Context } from 'cordis'
-import { decodeBase64ToBytes, ptyKill, ptySpawn, type PtyEvent } from '../ipc/pty'
+import { decodeBase64ToBytes, ptyAck, ptyKill, ptySpawn, type PtyEvent } from '../ipc/pty'
 
 export interface TerminalSessionMeta {
   id: string
@@ -28,6 +28,15 @@ interface ProjectTerminalBucket {
 
 /** Max bytes buffered while a freshly spawned session waits for its xterm to mount. */
 const MAX_EARLY_OUTPUT_BYTES = 256 * 1024
+/**
+ * Processed output is reported back in batches of this size. It has to stay
+ * below `MAX_UNACKED_OUTPUT` in `pty.rs`, together with the early output above,
+ * or the backend would pause for good.
+ */
+const ACK_BATCH_BYTES = 128 * 1024
+
+/** Receives raw output; must call `done` once the bytes have been processed. */
+export type OutputHandler = (bytes: Uint8Array, done: () => void) => void
 
 function shellDisplayName(shell: string): string {
   const normalized = shell.replace(/[\\/]+$/, '')
@@ -55,6 +64,8 @@ export class TerminalService extends Service {
   private readonly outputSinks = new Map<string, (bytes: Uint8Array) => void>()
   private readonly earlyOutput = new Map<string, Uint8Array[]>()
   private readonly earlyOutputBytes = new Map<string, number>()
+  /** Processed bytes not yet reported to the backend. */
+  private readonly unreportedBytes = new Map<string, number>()
 
   private snapshot: TerminalSnapshot = {
     root: null,
@@ -150,12 +161,14 @@ export class TerminalService extends Service {
     this.outputSinks.delete(id)
     this.earlyOutput.delete(id)
     this.earlyOutputBytes.delete(id)
+    this.unreportedBytes.delete(id)
   }
 
   private clearOutputRouting(): void {
     this.outputSinks.clear()
     this.earlyOutput.clear()
     this.earlyOutputBytes.clear()
+    this.unreportedBytes.clear()
   }
 
   private handleProjectClose(root: string): void {
@@ -184,14 +197,26 @@ export class TerminalService extends Service {
 
   // ---- output routing (direct callbacks, never reactive) ------------------
 
+  /**
+   * Every byte received has to end up here, shown or not: the backend stops
+   * reading while too much output is unaccounted for.
+   */
+  private consumed(id: string, bytes: number): void {
+    if (bytes <= 0 || !this.locateSession(id)) return
+    const total = (this.unreportedBytes.get(id) ?? 0) + bytes
+    if (total < ACK_BATCH_BYTES) {
+      this.unreportedBytes.set(id, total)
+      return
+    }
+    this.unreportedBytes.set(id, 0)
+    // Fails only if the session was closed meanwhile.
+    void ptyAck(id, total).catch(() => undefined)
+  }
+
   private deliverOutput(id: string, bytes: Uint8Array): void {
     const sink = this.outputSinks.get(id)
     if (sink) {
-      try {
-        sink(bytes)
-      } catch (error) {
-        console.error('[farledge] terminal output sink failed', error)
-      }
+      sink(bytes)
       return
     }
     if (!this.locateSession(id)) return
@@ -203,7 +228,8 @@ export class TerminalService extends Service {
     }
     let total = (this.earlyOutputBytes.get(id) ?? 0) + bytes.byteLength
     if (total > MAX_EARLY_OUTPUT_BYTES) {
-      let excess = total - MAX_EARLY_OUTPUT_BYTES
+      const overflow = total - MAX_EARLY_OUTPUT_BYTES
+      let excess = overflow
       while (excess > 0 && chunks.length > 0) {
         const first = chunks[0]
         if (first.byteLength <= excess) {
@@ -214,7 +240,8 @@ export class TerminalService extends Service {
           excess = 0
         }
       }
-      total = MAX_EARLY_OUTPUT_BYTES
+      this.consumed(id, overflow - excess)
+      total = MAX_EARLY_OUTPUT_BYTES + excess
       chunks.push(bytes)
     } else {
       chunks.push(bytes)
@@ -226,23 +253,39 @@ export class TerminalService extends Service {
    * Attach an xterm sink for a session's raw output bytes. Any output that
    * arrived before mount is flushed synchronously. Returns a detach function.
    */
-  attachOutput(id: string, handler: (bytes: Uint8Array) => void): () => void {
+  attachOutput(id: string, handler: OutputHandler): () => void {
     if (!this.locateSession(id)) return () => undefined
-    this.outputSinks.set(id, handler)
+    let attached = true
+    let inFlight = 0
+    const sink = (bytes: Uint8Array) => {
+      let pending = true
+      inFlight += bytes.byteLength
+      const done = () => {
+        if (!pending || !attached) return
+        pending = false
+        inFlight -= bytes.byteLength
+        this.consumed(id, bytes.byteLength)
+      }
+      try {
+        handler(bytes, done)
+      } catch (error) {
+        console.error('[farledge] terminal output sink failed', error)
+        done()
+      }
+    }
+    this.outputSinks.set(id, sink)
     const buffered = this.earlyOutput.get(id)
     if (buffered) {
       this.earlyOutput.delete(id)
       this.earlyOutputBytes.delete(id)
-      for (const chunk of buffered) {
-        try {
-          handler(chunk)
-        } catch (error) {
-          console.error('[farledge] terminal output sink failed', error)
-        }
-      }
+      for (const chunk of buffered) sink(chunk)
     }
     return () => {
-      if (this.outputSinks.get(id) === handler) this.outputSinks.delete(id)
+      if (!attached) return
+      attached = false
+      if (this.outputSinks.get(id) === sink) this.outputSinks.delete(id)
+      // A disposed view never finishes what it was still working on.
+      this.consumed(id, inFlight)
     }
   }
 

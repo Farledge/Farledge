@@ -52,6 +52,11 @@ export function ptyWrite(id: string, data: string): Promise<void> {
   return invoke<void>('pty_write', { id, data })
 }
 
+/** Report output bytes as processed; the backend pauses while too many are not. */
+export function ptyAck(id: string, bytes: number): Promise<void> {
+  return invoke<void>('pty_ack', { id, bytes })
+}
+
 export function ptyResize(id: string, cols: number, rows: number): Promise<void> {
   return invoke<void>('pty_resize', { id, cols, rows })
 }

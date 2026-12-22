@@ -34,6 +34,7 @@ pub fn run() {
             commands::git::git_log,
             commands::pty::pty_spawn,
             commands::pty::pty_write,
+            commands::pty::pty_ack,
             commands::pty::pty_resize,
             commands::pty::pty_kill,
             commands::pty::pty_kill_for_cwd,
