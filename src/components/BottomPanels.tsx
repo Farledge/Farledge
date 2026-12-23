@@ -146,7 +146,7 @@ export function BottomPanels() {
                   key={panel.id}
                   type="button"
                   onClick={() => ctx.uiSlots.openBottomPanel(panel.id)}
-                  className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors ${
+                  className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[calc(11px*var(--ui-scale,1))] font-medium transition-colors ${
                     active
                       ? 'bg-white/[0.08] text-text'
                       : 'text-muted hover:bg-hover hover:text-text'

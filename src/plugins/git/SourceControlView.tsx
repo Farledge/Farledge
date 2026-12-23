@@ -60,7 +60,7 @@ function SectionHeader({
   children,
 }: SectionHeaderProps) {
   return (
-    <div className="flex h-8 shrink-0 items-center gap-1 px-2 text-[10.5px] font-semibold tracking-[0.08em] text-faint uppercase">
+    <div className="flex h-8 shrink-0 items-center gap-1 px-2 text-[calc(10.5px*var(--ui-scale,1))] font-semibold tracking-[0.08em] text-faint uppercase">
       <button
         type="button"
         title={collapsed ? `Expand ${title}` : `Collapse ${title}`}
@@ -71,14 +71,14 @@ function SectionHeader({
         <span className="truncate">{title}</span>
         {typeof count === 'number' && (
           <span
-            className={`rounded-full px-1.5 py-px text-[9.5px] font-semibold tracking-normal ${badgeClass}`}
+            className={`rounded-full px-1.5 py-px text-[calc(9.5px*var(--ui-scale,1))] font-semibold tracking-normal ${badgeClass}`}
           >
             {count}
           </span>
         )}
       </button>
       {children && (
-        <div className="ml-auto flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium tracking-normal normal-case">
+        <div className="ml-auto flex shrink-0 items-center gap-0.5 text-[calc(10.5px*var(--ui-scale,1))] font-medium tracking-normal normal-case">
           {children}
         </div>
       )}
@@ -126,17 +126,17 @@ function SourceRow({
           onOpen()
         }
       }}
-      className="group flex min-h-[30px] cursor-default items-center gap-2 rounded-md px-2 py-1 text-[12px] outline-none transition-colors hover:bg-hover focus-visible:bg-hover"
+      className="group flex min-h-[30px] cursor-default items-center gap-2 rounded-md px-2 py-1 text-[calc(12px*var(--ui-scale,1))] outline-none transition-colors hover:bg-hover focus-visible:bg-hover"
     >
       <GitBadge code={badgeCode ?? entry.statusLabel} label={label} />
       <div className="min-w-0 flex-1">
         {secondary && (
-          <div className="truncate font-mono text-[10px] text-faint" title={secondary}>
+          <div className="truncate font-mono text-[calc(10px*var(--ui-scale,1))] text-faint" title={secondary}>
             {secondary} →
           </div>
         )}
         <div
-          className={`truncate font-mono text-[11.5px] ${
+          className={`truncate font-mono text-[calc(11.5px*var(--ui-scale,1))] ${
             deleted ? 'text-muted line-through decoration-faint/60' : 'text-text/90'
           }`}
           title={primary}
@@ -194,15 +194,15 @@ export function SourceControlView() {
             <TriangleAlert size={19} strokeWidth={1.7} />
           </div>
           <div>
-            <div className="text-[12.5px] font-medium text-text/90">Git is unavailable</div>
-            <p className="mt-1 max-w-[230px] break-words text-[11.5px] leading-relaxed text-muted">
+            <div className="text-[calc(12.5px*var(--ui-scale,1))] font-medium text-text/90">Git is unavailable</div>
+            <p className="mt-1 max-w-[230px] break-words text-[calc(11.5px*var(--ui-scale,1))] leading-relaxed text-muted">
               {git.error}
             </p>
           </div>
           <button
             type="button"
             onClick={() => void ctx.git.refresh(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[11.5px] font-medium text-text transition-colors hover:bg-white/[0.11]"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[calc(11.5px*var(--ui-scale,1))] font-medium text-text transition-colors hover:bg-white/[0.11]"
           >
             <RefreshCw size={12} />
             Retry
@@ -211,7 +211,7 @@ export function SourceControlView() {
       )
     }
     return (
-      <div className="flex h-full items-center justify-center gap-2 text-xs text-muted">
+      <div className="flex h-full items-center justify-center gap-2 text-[calc(12px*var(--ui-scale,1))] text-muted">
         <LoaderCircle size={14} className="animate-spin" />
         Reading repository…
       </div>
@@ -224,15 +224,15 @@ export function SourceControlView() {
         <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/[0.045] text-muted">
           <GitBranch size={19} strokeWidth={1.7} />
         </div>
-        <div className="text-[12.5px] font-medium text-text/90">Not a Git repository</div>
-        <p className="max-w-[220px] text-[11.5px] leading-relaxed text-muted">
+        <div className="text-[calc(12.5px*var(--ui-scale,1))] font-medium text-text/90">Not a Git repository</div>
+        <p className="max-w-[220px] text-[calc(11.5px*var(--ui-scale,1))] leading-relaxed text-muted">
           Open a folder inside a Git repository to see changes, stage files and commit.
         </p>
         <button
           type="button"
           title="Re-check this folder"
           onClick={() => void ctx.git.refresh(true)}
-          className="mt-1 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-text"
+          className="mt-1 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[calc(11.5px*var(--ui-scale,1))] text-muted transition-colors hover:bg-hover hover:text-text"
         >
           <RefreshCw size={12} className={git.loading ? 'animate-spin' : ''} />
           Check again
@@ -355,13 +355,13 @@ export function SourceControlView() {
         <div className="flex min-w-0 items-center gap-1.5">
           <GitBranch size={13} className="shrink-0 text-accent/90" />
           <span
-            className="truncate text-[12px] font-medium text-text/90"
+            className="truncate text-[calc(12px*var(--ui-scale,1))] font-medium text-text/90"
             title={status.upstream ? `Tracking ${status.upstream}` : 'No upstream configured'}
           >
             {branchLabel}
           </span>
           {(status.ahead > 0 || status.behind > 0) && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-px text-[10px]">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-px text-[calc(10px*var(--ui-scale,1))]">
               {status.ahead > 0 && (
                 <span className="inline-flex items-center gap-0.5 text-success">
                   <ArrowUp size={9} />
@@ -396,10 +396,10 @@ export function SourceControlView() {
           rows={2}
           spellCheck={false}
           placeholder="Describe your changes…"
-          className="block w-full resize-none rounded-lg border border-border bg-app/70 px-2.5 py-2 text-[12px] leading-relaxed text-text outline-none transition-colors placeholder:text-faint focus:border-accent/50 focus:ring-1 focus:ring-accent/20"
+          className="block w-full resize-none rounded-lg border border-border bg-app/70 px-2.5 py-2 text-[calc(12px*var(--ui-scale,1))] leading-relaxed text-text outline-none transition-colors placeholder:text-faint focus:border-accent/50 focus:ring-1 focus:ring-accent/20"
         />
         <div className="mt-2 flex items-center justify-between gap-2">
-          <span className="min-w-0 truncate text-[10.5px] text-faint" title={shortcutLabel('Mod+Enter')}>
+          <span className="min-w-0 truncate text-[calc(10.5px*var(--ui-scale,1))] text-faint" title={shortcutLabel('Mod+Enter')}>
             {commitHint}
           </span>
           <button
@@ -407,7 +407,7 @@ export function SourceControlView() {
             disabled={!canCommit}
             title={`Commit (${shortcutLabel('Mod+Enter')})`}
             onClick={() => void submitCommit()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent px-2.5 py-1.5 text-[11.5px] font-semibold text-[#08111f] transition-all enabled:hover:brightness-110 disabled:cursor-default disabled:bg-white/[0.05] disabled:text-faint"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent px-2.5 py-1.5 text-[calc(11.5px*var(--ui-scale,1))] font-semibold text-[#08111f] transition-all enabled:hover:brightness-110 disabled:cursor-default disabled:bg-white/[0.05] disabled:text-faint"
           >
             {busy === 'commit' ? (
               <LoaderCircle size={12} className="animate-spin" />
@@ -418,7 +418,7 @@ export function SourceControlView() {
           </button>
         </div>
         {git.actionError && (
-          <div className="mt-2 flex items-start gap-1.5 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[11px] leading-snug text-danger">
+          <div className="mt-2 flex items-start gap-1.5 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[calc(11px*var(--ui-scale,1))] leading-snug text-danger">
             <span className="min-w-0 flex-1 break-words selectable">{git.actionError}</span>
             <button
               type="button"
@@ -439,8 +439,8 @@ export function SourceControlView() {
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-success/10 text-success">
               <Check size={18} strokeWidth={2} />
             </div>
-            <div className="text-[12.5px] font-medium text-text/90">Working tree clean</div>
-            <p className="max-w-[200px] text-[11.5px] leading-relaxed text-muted">
+            <div className="text-[calc(12.5px*var(--ui-scale,1))] font-medium text-text/90">Working tree clean</div>
+            <p className="max-w-[200px] text-[calc(11.5px*var(--ui-scale,1))] leading-relaxed text-muted">
               No staged, unstaged or untracked changes.
             </p>
           </div>
@@ -637,7 +637,7 @@ export function SourceControlView() {
           {!collapsed.commits && (
             <div className="px-1.5 pb-2">
               {git.log.length === 0 && !git.logLoading && (
-                <div className="px-2.5 py-1.5 text-[11.5px] text-faint">No commits yet</div>
+                <div className="px-2.5 py-1.5 text-[calc(11.5px*var(--ui-scale,1))] text-faint">No commits yet</div>
               )}
               {git.log.map((commit) => (
                 <div
@@ -645,8 +645,8 @@ export function SourceControlView() {
                   title={`${commit.subject}\n${commit.author} · ${commit.shortHash}`}
                   className="rounded-md px-2.5 py-1.5 transition-colors hover:bg-hover/70"
                 >
-                  <div className="truncate text-[12px] text-text/90">{commit.subject}</div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-faint">
+                  <div className="truncate text-[calc(12px*var(--ui-scale,1))] text-text/90">{commit.subject}</div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[calc(10px*var(--ui-scale,1))] text-faint">
                     <span className="shrink-0 font-mono text-muted">{commit.shortHash}</span>
                     <span>·</span>
                     <span className="min-w-0 flex-1 truncate">{commit.author}</span>

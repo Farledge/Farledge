@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
-/** Every row must be exactly this tall. */
+/** Default height of every row; callers may override it (e.g. with UI font size). */
 export const ROW_HEIGHT = 26
 /** Rows kept ready beyond each edge of the viewport. */
 const OVERSCAN = 10
@@ -13,10 +13,15 @@ interface Range {
 }
 
 /** `top` is where the list starts relative to the top of the viewport. */
-export function visibleRange(top: number, viewportHeight: number, count: number): Range {
+export function visibleRange(
+  top: number,
+  viewportHeight: number,
+  count: number,
+  rowHeight = ROW_HEIGHT,
+): Range {
   const clamp = (value: number) => Math.min(Math.max(value, 0), count)
-  const first = Math.floor(-top / ROW_HEIGHT) - OVERSCAN
-  const last = Math.ceil((viewportHeight - top) / ROW_HEIGHT) + OVERSCAN
+  const first = Math.floor(-top / rowHeight) - OVERSCAN
+  const last = Math.ceil((viewportHeight - top) / rowHeight) + OVERSCAN
   return {
     start: clamp(Math.floor(first / STEP) * STEP),
     end: clamp(Math.ceil(last / STEP) * STEP),
@@ -30,6 +35,7 @@ interface VirtualRowsProps<T extends { key: string }> {
   renderRow: (row: T) => ReactNode
   /** Rows that stay mounted off screen, e.g. an input holding typed text. */
   isPinned: (row: T) => boolean
+  rowHeight?: number
 }
 
 /** Renders only the rows near the viewport of a shared scroll container. */
@@ -38,6 +44,7 @@ export function VirtualRows<T extends { key: string }>({
   scroller,
   renderRow,
   isPinned,
+  rowHeight = ROW_HEIGHT,
 }: VirtualRowsProps<T>) {
   const listRef = useRef<HTMLDivElement | null>(null)
   /** Unmounting the focused row would throw keyboard users back to the start. */
@@ -49,11 +56,11 @@ export function VirtualRows<T extends { key: string }>({
     const list = listRef.current
     if (!list || !scroller) return
     const top = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-    const next = visibleRange(top, scroller.clientHeight, count)
+    const next = visibleRange(top, scroller.clientHeight, count, rowHeight)
     setRange((current) =>
       current.start === next.start && current.end === next.end ? current : next,
     )
-  }, [scroller, count])
+  }, [scroller, count, rowHeight])
 
   // Content above may have grown or shrunk with any render of the tree.
   useLayoutEffect(measure)
@@ -77,7 +84,7 @@ export function VirtualRows<T extends { key: string }>({
       <div
         key={row.key}
         className="absolute right-0 left-0"
-        style={{ top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
+        style={{ top: index * rowHeight, height: rowHeight }}
         onFocus={() => {
           focusedKeyRef.current = row.key
         }}
@@ -91,7 +98,7 @@ export function VirtualRows<T extends { key: string }>({
   })
 
   return (
-    <div ref={listRef} className="relative" style={{ height: count * ROW_HEIGHT }}>
+    <div ref={listRef} className="relative" style={{ height: count * rowHeight }}>
       {mounted}
     </div>
   )

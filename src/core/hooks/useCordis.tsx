@@ -13,6 +13,7 @@ import type { CommandSnapshotItem } from '../services/commands'
 import type { FileHandler } from '../services/fileHandlers'
 import type { GitSnapshot } from '../services/git'
 import type { TerminalSnapshot } from '../services/terminal'
+import type { SettingsSnapshot } from '../services/settings'
 
 const CordisContext = createContext<Context | null>(null)
 
@@ -83,5 +84,12 @@ export function useTerminal(): TerminalSnapshot {
   const ctx = useCordis()
   const subscribe = useCallback((listener: () => void) => ctx.terminal.subscribe(listener), [ctx])
   const getSnapshot = useCallback(() => ctx.terminal.getSnapshot(), [ctx])
+  return useServiceSnapshot(subscribe, getSnapshot)
+}
+
+export function useSettings(): SettingsSnapshot {
+  const ctx = useCordis()
+  const subscribe = useCallback((listener: () => void) => ctx.settings.subscribe(listener), [ctx])
+  const getSnapshot = useCallback(() => ctx.settings.getSnapshot(), [ctx])
   return useServiceSnapshot(subscribe, getSnapshot)
 }

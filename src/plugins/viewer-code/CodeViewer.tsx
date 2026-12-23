@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { FileCode, FileWarning, LoaderCircle, Pencil, Save } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import { readTextFile } from '../../core/ipc/fs'
+import { useSettings } from '../../core/hooks/useCordis'
 import { formatBytes, languageLabel, shortcutLabel } from '../../lib/format'
 import { FileNotice } from '../shared/FileNotice'
 
@@ -11,6 +12,7 @@ const CodeEditor = lazy(() =>
 )
 
 export function CodeViewer({ ctx, tab }: ViewerProps) {
+  const settings = useSettings()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<'binary' | 'tooLarge' | null>(null)
@@ -139,6 +141,7 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
             tab={tab}
             initialContent={tab.content ?? ''}
             readOnly={!isEditing}
+            wrap={settings.settings.editor.wordWrap}
           />
         </Suspense>
       </div>

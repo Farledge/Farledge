@@ -56,8 +56,12 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loadTick, setLoadTick] = useState(0)
-  const [mode, setMode] = useState<DiffMode>('split')
-  const [collapse, setCollapse] = useState(true)
+  const [mode, setMode] = useState<DiffMode>(
+    () => ctx.settings.getSnapshot().settings.diff.defaultMode,
+  )
+  const [collapse, setCollapse] = useState<boolean>(
+    () => ctx.settings.getSnapshot().settings.diff.collapseUnchanged,
+  )
   const [rendering, setRendering] = useState(false)
   const hostRef = useRef<HTMLDivElement | null>(null)
 

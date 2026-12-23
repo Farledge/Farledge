@@ -86,4 +86,13 @@ export function registerCoreCommands(ctx: Context): void {
       ctx.tabs.toggleActiveMode()
     },
   })
+
+  ctx.commands.register({
+    id: 'settings.open',
+    title: 'Settings…',
+    shortcut: 'Mod+,',
+    run: () => {
+      ctx.settings.open()
+    },
+  })
 }

@@ -9,6 +9,7 @@ import { WorkspaceService } from './core/services/workspace'
 import { GitService } from './core/services/git'
 import { TerminalService } from './core/services/terminal'
 import { TabService } from './core/services/tabs'
+import { SettingsService } from './core/services/settings'
 import { registerCoreCommands } from './core/registerCommands'
 import { CordisProvider } from './core/hooks/useCordis'
 import { explorerPlugin } from './plugins/explorer'
@@ -32,6 +33,7 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(GitService)
   await ctx.plugin(TerminalService)
   await ctx.plugin(TabService)
+  await ctx.plugin(SettingsService)
   registerCoreCommands(ctx)
 
   // Static plugins: each contributes a sidebar view and/or lazy viewer handlers.

@@ -20,7 +20,7 @@ function isMacPlatform(): boolean {
 }
 
 /** Commands that stay active even while keyboard focus is inside xterm. */
-const TERMINAL_ALLOWED_COMMANDS = new Set(['terminal.toggle'])
+const TERMINAL_ALLOWED_COMMANDS = new Set(['terminal.toggle', 'settings.open'])
 
 function isInsideTerminal(event: KeyboardEvent): boolean {
   const target = event.target

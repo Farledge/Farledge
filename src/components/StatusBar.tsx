@@ -27,7 +27,7 @@ export function StatusBar() {
   const rightItems = slots.status.filter((item) => item.align === 'right')
 
   return (
-    <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-border bg-[#0d0f13] px-3 text-[11px] text-muted">
+    <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-border bg-[#0d0f13] px-3 text-[calc(11px*var(--ui-scale,1))] text-muted">
       <div className="flex min-w-0 items-center gap-2">
         <span className="inline-flex min-w-0 items-center gap-1.5" title={root ?? undefined}>
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success/80" />
@@ -56,18 +56,18 @@ export function StatusBar() {
                   className={`shrink-0 ${fileIconClass}`}
                 />
               )}
-              <span className="max-w-[260px] truncate font-mono text-[10.5px] text-text/80">
+              <span className="max-w-[260px] truncate font-mono text-[calc(10.5px*var(--ui-scale,1))] text-text/80">
                 {activeTab.relativePath}
               </span>
             </span>
             {customStatusLabel ? (
-              <span className="shrink-0 rounded bg-accent-soft px-1.5 py-px text-[10px] text-accent">
+              <span className="shrink-0 rounded bg-accent-soft px-1.5 py-px text-[calc(10px*var(--ui-scale,1))] text-accent">
                 {customStatusLabel}
               </span>
             ) : isFile ? (
               <>
                 {handler?.canEdit && (
-                  <span className="shrink-0 rounded bg-white/[0.05] px-1.5 py-px text-[10px] text-muted">
+                  <span className="shrink-0 rounded bg-white/[0.05] px-1.5 py-px text-[calc(10px*var(--ui-scale,1))] text-muted">
                     {activeTab.mode === 'edit' ? 'Editing' : 'Read'}
                   </span>
                 )}
@@ -76,7 +76,7 @@ export function StatusBar() {
                     type="button"
                     title={`${tabs.saveError} — click to dismiss`}
                     onClick={() => ctx.tabs.clearSaveError()}
-                    className="max-w-[280px] shrink-0 truncate rounded bg-danger/12 px-1.5 py-px text-[10.5px] text-danger hover:bg-danger/20"
+                    className="max-w-[280px] shrink-0 truncate rounded bg-danger/12 px-1.5 py-px text-[calc(10.5px*var(--ui-scale,1))] text-danger hover:bg-danger/20"
                   >
                     Save failed
                   </button>

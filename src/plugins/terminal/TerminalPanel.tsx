@@ -9,9 +9,14 @@ import {
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react'
-import { useCordis, useTerminal, useUiSlots, useWorkspace } from '../../core/hooks/useCordis'
+import { useCordis, useSettings, useTerminal, useUiSlots, useWorkspace } from '../../core/hooks/useCordis'
 import { ptyResize, ptyWrite } from '../../core/ipc/pty'
 import type { TerminalSessionMeta } from '../../core/services/terminal'
+import {
+  DEFAULT_MONO_STACK,
+  resolveFontStack,
+  terminalLineHeightFromMono,
+} from '../../core/services/settings'
 import { shortcutLabel } from '../../lib/format'
 
 function errorText(reason: unknown): string {
@@ -43,9 +48,6 @@ const TERMINAL_THEME = {
   brightWhite: '#f1f2f5',
 } as const
 
-const TERMINAL_FONT =
-  '"SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace'
-
 interface TerminalSessionViewProps {
   session: TerminalSessionMeta
   visible: boolean
@@ -58,12 +60,20 @@ interface TerminalSessionViewProps {
  */
 function TerminalSessionView({ session, visible }: TerminalSessionViewProps) {
   const ctx = useCordis()
+  const settings = useSettings().settings
   const containerRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<XTerminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const visibleRef = useRef(visible)
   const exitedRef = useRef(session.exited)
   const [restarting, setRestarting] = useState(false)
+
+  const fontFamily = resolveFontStack(settings.mono.fontFamily, DEFAULT_MONO_STACK)
+  const fontSize = settings.mono.fontSize
+  const lineHeight = terminalLineHeightFromMono(settings.mono.lineHeight)
+  const cursorStyle = settings.terminal.cursorStyle
+  const cursorBlink = settings.terminal.cursorBlink
+  const scrollback = settings.terminal.scrollback
 
   visibleRef.current = visible
   exitedRef.current = session.exited
@@ -88,13 +98,13 @@ function TerminalSessionView({ session, visible }: TerminalSessionViewProps) {
     if (!container) return
 
     const term = new XTerminal({
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      fontFamily: TERMINAL_FONT,
-      fontSize: 12.5,
-      lineHeight: 1.25,
+      cursorBlink,
+      cursorStyle,
+      fontFamily,
+      fontSize,
+      lineHeight,
       letterSpacing: 0,
-      scrollback: 5000,
+      scrollback,
       allowTransparency: false,
       theme: TERMINAL_THEME,
     })
@@ -159,6 +169,22 @@ function TerminalSessionView({ session, visible }: TerminalSessionViewProps) {
     // Mount once per session id; ctx is stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id, ctx, fitNow])
+
+  // Apply live setting changes to the already-running xterm instance.
+  useEffect(() => {
+    const term = termRef.current
+    if (!term) return
+    term.options.fontFamily = fontFamily
+    term.options.fontSize = fontSize
+    term.options.lineHeight = lineHeight
+    term.options.cursorStyle = cursorStyle
+    term.options.cursorBlink = cursorBlink
+    term.options.scrollback = scrollback
+    if (!visibleRef.current) return
+    fitNow()
+    const raf = requestAnimationFrame(() => fitNow())
+    return () => cancelAnimationFrame(raf)
+  }, [fontFamily, fontSize, lineHeight, cursorStyle, cursorBlink, scrollback, fitNow])
 
   // Re-fit and focus whenever this session becomes the visible one again.
   useEffect(() => {

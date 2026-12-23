@@ -28,7 +28,7 @@ export function TabBar() {
   return (
     <div className="flex h-10 shrink-0 items-stretch border-b border-border bg-panel/50">
       {tabs.tabs.length === 0 ? (
-        <div className="flex flex-1 items-center px-4 text-[11.5px] text-faint">No file open</div>
+        <div className="flex flex-1 items-center px-4 text-[calc(11.5px*var(--ui-scale,1))] text-faint">No file open</div>
       ) : (
         <div className="no-scrollbar flex min-w-0 flex-1 items-stretch overflow-x-auto">
           {tabs.tabs.map((tab) => {
@@ -47,7 +47,7 @@ export function TabBar() {
                 title={tab.tooltip ?? tab.relativePath}
                 onClick={() => ctx.tabs.setActive(tab.id)}
                 onAuxClick={(event) => handleAuxClick(event, tab.id)}
-                className={`group relative flex h-full min-w-[118px] max-w-[240px] shrink-0 cursor-default items-center gap-1.5 border-r border-border pr-1.5 pl-3 text-[12.5px] transition-colors ${
+                className={`group relative flex h-full min-w-[118px] max-w-[240px] shrink-0 cursor-default items-center gap-1.5 border-r border-border pr-1.5 pl-3 text-[calc(12.5px*var(--ui-scale,1))] transition-colors ${
                   isActive
                     ? 'bg-app text-text'
                     : 'text-muted hover:bg-hover hover:text-text'
@@ -60,7 +60,7 @@ export function TabBar() {
                 <span className="min-w-0 flex-1 truncate">{tab.name}</span>
                 {tab.badge && (
                   <span
-                    className={`shrink-0 rounded px-1 py-px text-[9px] font-medium tracking-wide uppercase ${
+                    className={`shrink-0 rounded px-1 py-px text-[calc(9px*var(--ui-scale,1))] font-medium tracking-wide uppercase ${
                       BADGE_TONES[tab.badgeTone ?? 'neutral']
                     }`}
                   >
@@ -107,7 +107,7 @@ export function TabBar() {
               type="button"
               title="Read mode"
               onClick={() => ctx.tabs.setMode(activeTab.id, 'view')}
-              className={`inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[calc(11px*var(--ui-scale,1))] font-medium transition-colors ${
                 activeTab.mode === 'view'
                   ? 'bg-white/[0.09] text-text'
                   : 'text-muted hover:text-text'
@@ -120,7 +120,7 @@ export function TabBar() {
               type="button"
               title={`Edit mode (${shortcutLabel('Mod+E')})`}
               onClick={() => ctx.tabs.setMode(activeTab.id, 'edit')}
-              className={`inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[calc(11px*var(--ui-scale,1))] font-medium transition-colors ${
                 activeTab.mode === 'edit'
                   ? 'bg-accent-soft text-accent'
                   : 'text-muted hover:text-text'
@@ -135,7 +135,7 @@ export function TabBar() {
               type="button"
               title={`Save (${shortcutLabel('Mod+S')})`}
               onClick={() => void ctx.tabs.saveTab(activeTab.id)}
-              className="inline-flex items-center gap-1 rounded-md bg-accent/15 px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/25"
+              className="inline-flex items-center gap-1 rounded-md bg-accent/15 px-2 py-1 text-[calc(11px*var(--ui-scale,1))] font-medium text-accent transition-colors hover:bg-accent/25"
             >
               <Save size={11.5} />
               Save

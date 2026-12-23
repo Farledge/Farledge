@@ -1,4 +1,4 @@
-import { AppWindow, FolderPlus } from 'lucide-react'
+import { AppWindow, FolderPlus, Settings } from 'lucide-react'
 import type { SidebarViewDef } from '../core/services/uiSlots'
 import { shortcutLabel } from '../lib/format'
 import { FarledgeMark } from './FarledgeMark'
@@ -10,6 +10,7 @@ interface ActivityRailProps {
   onSelect: (id: string) => void
   onOpenFolder: () => void
   onNewWindow: () => void
+  onOpenSettings: () => void
 }
 
 export function ActivityRail({
@@ -19,6 +20,7 @@ export function ActivityRail({
   onSelect,
   onOpenFolder,
   onNewWindow,
+  onOpenSettings,
 }: ActivityRailProps) {
   return (
     <nav
@@ -66,6 +68,14 @@ export function ActivityRail({
         className="flex h-8 w-8 items-center justify-center rounded-lg text-faint transition-colors hover:bg-hover hover:text-text"
       >
         <AppWindow size={16} strokeWidth={1.75} />
+      </button>
+      <button
+        type="button"
+        title={`Settings (${shortcutLabel('Mod+,')})`}
+        onClick={onOpenSettings}
+        className="flex h-8 w-8 items-center justify-center rounded-lg text-faint transition-colors hover:bg-hover hover:text-text"
+      >
+        <Settings size={16} strokeWidth={1.75} />
       </button>
     </nav>
   )

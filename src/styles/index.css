@@ -34,7 +34,7 @@
     background-color: var(--color-app);
     color: var(--color-text);
     font-family: var(--font-sans);
-    font-size: 13px;
+    font-size: var(--ui-font-size, 13px);
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -157,10 +157,11 @@
 
 .markdown-body {
   color: #d7dae0;
-  font-size: 14px;
-  line-height: 1.72;
+  font-family: var(--md-font-family, var(--font-sans));
+  font-size: var(--md-font-size, 14px);
+  line-height: var(--md-line-height, 1.72);
   word-wrap: break-word;
-  max-width: 920px;
+  max-width: var(--md-max-width, 920px);
   margin: 0 auto;
   padding: 40px 48px 96px;
 }
@@ -293,7 +294,7 @@
   padding: 0;
   background: transparent;
   color: #d9dde4;
-  font-size: 12.5px;
+  font-size: var(--editor-font-size, 12.5px);
   white-space: pre;
 }
 .markdown-body table {
@@ -304,7 +305,7 @@
   margin: 0 0 1.2em;
   border-collapse: collapse;
   border-spacing: 0;
-  font-size: 13px;
+  font-size: 0.93em;
 }
 .markdown-body th,
 .markdown-body td {
@@ -362,7 +363,7 @@
 
 .cm-editor {
   height: 100%;
-  font-size: 12.5px;
+  font-size: var(--editor-font-size, 12.5px);
   background: transparent;
   user-select: text;
 }
@@ -371,7 +372,7 @@
 }
 .cm-editor .cm-scroller {
   font-family: var(--font-mono);
-  line-height: 1.62;
+  line-height: var(--editor-line-height, 1.6);
 }
 .cm-editor .cm-content {
   caret-color: #6ea8fe;

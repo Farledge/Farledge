@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Context } from 'cordis'
 import { basicSetup } from 'codemirror'
 import { indentWithTab } from '@codemirror/commands'
-import { EditorState, type Extension } from '@codemirror/state'
+import { Compartment, EditorState, type Extension } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import type { Tab } from '../../core/services/tabs'
 import { farledgeEditorExtensions } from './editorTheme'
@@ -27,6 +27,9 @@ export interface CodeEditorProps {
 export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = false }: CodeEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
+  const wrapCompartmentRef = useRef<Compartment | null>(null)
+  const wrapRef = useRef(wrap)
+  wrapRef.current = wrap
   /**
    * CodeMirror drops the original line breaks, so text read back from it is
    * joined with the file's own ending. The baseline uses the same ending, which
@@ -47,10 +50,13 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
 
     const mount = (language: Extension) => {
       if (cancelled || !containerRef.current) return
+      const wrapCompartment = new Compartment()
+      wrapCompartmentRef.current = wrapCompartment
       const extensions: Extension[] = [
         basicSetup,
         ...farledgeEditorExtensions,
         language,
+        wrapCompartment.of(wrapRef.current ? EditorView.lineWrapping : []),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return
           const { doc } = update.state
@@ -60,7 +66,6 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
           ctx.tabs.setDirty(tab.id, dirty)
         }),
       ]
-      if (wrap) extensions.push(EditorView.lineWrapping)
       if (readOnly) {
         extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false))
       } else {
@@ -85,10 +90,21 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
       cancelled = true
       view?.destroy()
       viewRef.current = null
+      wrapCompartmentRef.current = null
     }
     // The editor is created once per mount; tab.id/mode changes are keyed by the parent.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id, readOnly])
+
+  // Reconfigure word wrap in place so drafts, selection and undo history survive.
+  useEffect(() => {
+    const view = viewRef.current
+    const wrapCompartment = wrapCompartmentRef.current
+    if (!view || !wrapCompartment) return
+    view.dispatch({
+      effects: wrapCompartment.reconfigure(wrap ? EditorView.lineWrapping : []),
+    })
+  }, [wrap])
 
   // When a save updates the baseline, re-evaluate dirty against the live document.
   useEffect(() => {

@@ -22,8 +22,9 @@ import {
 } from 'lucide-react'
 import type { DirEntry } from '../../core/ipc/fs'
 import { createEntry, deleteEntry, listDir, renameEntry } from '../../core/ipc/fs'
-import { useCordis, useGit, useTabs, useWorkspace } from '../../core/hooks/useCordis'
+import { useCordis, useGit, useSettings, useTabs, useWorkspace } from '../../core/hooks/useCordis'
 import { confirmAction } from '../../core/dialog'
+import { explorerRowHeightFromUi } from '../../core/services/settings'
 import { dirname } from '../../lib/format'
 import { isPathWithin } from '../../lib/path'
 import { fileIconSpec } from '../../components/FileIcon'
@@ -39,6 +40,9 @@ import {
 } from './treeCache'
 import { buildTreeRows, type CreateTarget, type RenameTarget, type TreeRow } from './treeRows'
 import { VirtualRows } from './VirtualRows'
+
+/** Last dotfile visibility the tree cache was loaded with (module-level so it survives unmount). */
+let lastAppliedShowHidden: boolean | null = null
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -131,7 +135,7 @@ function InlineNameInput({
 
   return (
     <div
-      className="flex h-[26px] items-center gap-1 pr-2"
+      className="flex h-full items-center gap-1 pr-2"
       style={{ paddingLeft: 10 + depth * 12 + 20 }}
     >
       <Icon size={14} strokeWidth={1.7} className={`shrink-0 ${spec.className}`} />
@@ -147,7 +151,7 @@ function InlineNameInput({
           if (!busy) void commit()
         }}
         onKeyDown={handleKeyDown}
-        className="h-[22px] min-w-0 flex-1 rounded-[5px] border border-accent/60 bg-app px-1.5 text-[12px] text-text outline-none placeholder:text-faint focus:ring-1 focus:ring-accent/30"
+        className="h-[calc(100%-4px)] min-w-0 flex-1 rounded-[5px] border border-accent/60 bg-app px-1.5 text-[calc(12px*var(--ui-scale,1))] text-text outline-none placeholder:text-faint focus:ring-1 focus:ring-accent/30"
       />
     </div>
   )
@@ -158,19 +162,15 @@ export function ExplorerView() {
   const workspace = useWorkspace()
   const tabs = useTabs()
   const git = useGit()
+  const settings = useSettings().settings
   const openProjects = workspace.openProjects
   const activeRoot = workspace.activeRoot
+  const showHidden = settings.explorer.showHiddenFiles
+  const rowHeight = explorerRowHeightFromUi(settings.ui.fontSize)
 
   const [, setTreeVersion] = useState(0)
   const bump = useCallback(() => setTreeVersion((v) => v + 1), [])
 
-  const [showHidden, setShowHidden] = useState<boolean>(() => {
-    try {
-      return globalThis.localStorage?.getItem('farledge.explorer.showHidden') === '1'
-    } catch {
-      return false
-    }
-  })
   const [creating, setCreating] = useState<CreateTarget | null>(null)
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -238,6 +238,18 @@ export function ExplorerView() {
     if (mutated) bump()
   }, [openProjects, loadDir, bump])
 
+  // Reload whenever dotfile visibility changes (Explorer toolbar, Settings modal
+  // or another window). Skip the initial mount run to avoid double-fetching.
+  useEffect(() => {
+    const previous = lastAppliedShowHidden
+    lastAppliedShowHidden = showHidden
+    if (previous === null || previous === showHidden) return
+    for (const [cacheRoot, cache] of projectTrees) {
+      markAllStale(cache)
+      flushStaleForProject(cacheRoot)
+    }
+  }, [showHidden, flushStaleForProject])
+
   // Reload whatever changed: while mounted, and what piled up while another
   // sidebar was showing.
   useEffect(() => {
@@ -262,7 +274,7 @@ export function ExplorerView() {
 
   if (openProjects.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center px-4 text-center text-xs text-faint">
+      <div className="flex h-full items-center justify-center px-4 text-center text-[calc(12px*var(--ui-scale,1))] text-faint">
         No project open
       </div>
     )
@@ -335,18 +347,7 @@ export function ExplorerView() {
   }
 
   const toggleHidden = () => {
-    const next = !showHidden
-    setShowHidden(next)
-    showHiddenRef.current = next
-    try {
-      globalThis.localStorage?.setItem('farledge.explorer.showHidden', next ? '1' : '0')
-    } catch {
-      // ignore storage failures
-    }
-    for (const [cacheRoot, cache] of projectTrees) {
-      markAllStale(cache)
-      flushStaleForProject(cacheRoot)
-    }
+    ctx.settings.update({ explorer: { showHiddenFiles: !showHidden } })
   }
 
   const startCreate = (projectRoot: string, isDir: boolean, explicitParent?: string) => {
@@ -539,7 +540,7 @@ export function ExplorerView() {
             else openFile(projectRoot, entry)
           }
         }}
-        className={`group mx-1.5 flex h-[26px] cursor-default items-center gap-1 rounded-md pr-1 text-[12.5px] outline-none transition-colors ${
+        className={`group mx-1.5 flex h-full cursor-default items-center gap-1 rounded-md pr-1 text-[calc(12.5px*var(--ui-scale,1))] outline-none transition-colors ${
           isActiveFile
             ? 'bg-accent-soft text-text'
             : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
@@ -642,20 +643,20 @@ export function ExplorerView() {
         )
       case 'loading':
         return (
-          <div className="flex h-full items-center text-[11.5px] text-faint" style={indent}>
+          <div className="flex h-full items-center text-[calc(11.5px*var(--ui-scale,1))] text-faint" style={indent}>
             Loading…
           </div>
         )
       case 'empty':
         return (
-          <div className="flex h-full items-center text-[11.5px] text-faint/80 italic" style={indent}>
+          <div className="flex h-full items-center text-[calc(11.5px*var(--ui-scale,1))] text-faint/80 italic" style={indent}>
             {row.isRoot ? 'This folder is empty' : 'Empty'}
           </div>
         )
       case 'error':
         return (
           <div
-            className="flex h-full items-center justify-between gap-2 pr-2 text-[11.5px] text-danger/90"
+            className="flex h-full items-center justify-between gap-2 pr-2 text-[calc(11.5px*var(--ui-scale,1))] text-danger/90"
             style={indent}
           >
             <span className="truncate" title={row.message}>
@@ -663,7 +664,7 @@ export function ExplorerView() {
             </span>
             <button
               type="button"
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-text"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[calc(11px*var(--ui-scale,1))] text-muted hover:bg-hover hover:text-text"
               onClick={() => void loadDir(projectRoot, row.dir)}
             >
               Retry
@@ -672,7 +673,7 @@ export function ExplorerView() {
         )
       case 'refreshFailed':
         return (
-          <div className="flex h-full items-center pr-2 text-[11px] text-danger/80" style={indent}>
+          <div className="flex h-full items-center pr-2 text-[calc(11px*var(--ui-scale,1))] text-danger/80" style={indent}>
             <span className="truncate" title={row.message}>
               Refresh failed: {row.message}
             </span>
@@ -741,7 +742,7 @@ export function ExplorerView() {
       </div>
 
       {actionError && (
-        <div className="mx-2 mt-2 flex items-start gap-1.5 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[11px] leading-snug text-danger">
+        <div className="mx-2 mt-2 flex items-start gap-1.5 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[calc(11px*var(--ui-scale,1))] leading-snug text-danger">
           <span className="min-w-0 flex-1 break-words">{actionError}</span>
           <button
             type="button"
@@ -781,7 +782,7 @@ export function ExplorerView() {
                     handleProjectHeaderClick(project.root)
                   }
                 }}
-                className={`group relative mx-1 flex h-[28px] cursor-default items-center gap-1 rounded-md pr-1 pl-1.5 text-[12px] outline-none transition-colors ${
+                className={`group relative mx-1 flex h-[28px] cursor-default items-center gap-1 rounded-md pr-1 pl-1.5 text-[calc(12px*var(--ui-scale,1))] outline-none transition-colors ${
                   isActive
                     ? 'bg-white/[0.045] text-text'
                     : 'text-muted hover:bg-hover hover:text-text focus-visible:bg-hover'
@@ -817,7 +818,7 @@ export function ExplorerView() {
                   )}
                   {gitChanges > 0 && (
                     <span
-                      className="rounded-full bg-white/[0.06] px-1.5 py-px text-[9.5px] font-medium text-muted tabular-nums"
+                      className="rounded-full bg-white/[0.06] px-1.5 py-px text-[calc(9.5px*var(--ui-scale,1))] font-medium text-muted tabular-nums"
                       title={`${gitChanges} Git ${gitChanges === 1 ? 'change' : 'changes'}`}
                     >
                       {gitChanges}
@@ -871,6 +872,7 @@ export function ExplorerView() {
                     scroller={scroller}
                     renderRow={(row) => renderRow(project.root, row)}
                     isPinned={isInputRow}
+                    rowHeight={rowHeight}
                   />
                 </div>
               )}

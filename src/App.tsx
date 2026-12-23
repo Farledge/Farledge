@@ -7,6 +7,7 @@ import { TabBar } from './components/TabBar'
 import { ViewerHost } from './components/ViewerHost'
 import { BottomPanels } from './components/BottomPanels'
 import { StatusBar } from './components/StatusBar'
+import { SettingsModal } from './components/SettingsModal'
 import { basename, shortcutLabel } from './lib/format'
 import { setWindowTitle } from './core/ipc/window'
 
@@ -65,7 +66,12 @@ export function App() {
   }, [workspace.activeRoot])
 
   if (!workspace.activeRoot) {
-    return <EmptyState />
+    return (
+      <>
+        <EmptyState />
+        <SettingsModal />
+      </>
+    )
   }
 
   const root = workspace.activeRoot
@@ -114,6 +120,7 @@ export function App() {
   }
 
   return (
+    <>
     <div className="flex h-full w-full flex-col overflow-hidden bg-app text-text">
       <div className="flex min-h-0 flex-1">
         <ActivityRail
@@ -123,6 +130,7 @@ export function App() {
           onSelect={handleSelectView}
           onOpenFolder={() => void ctx.commands.execute('workspace.openFolder')}
           onNewWindow={() => void ctx.commands.execute('workspace.newWindow')}
+          onOpenSettings={() => void ctx.commands.execute('settings.open')}
         />
 
         {sidebarOpen && activeView && (
@@ -196,5 +204,7 @@ export function App() {
 
       <StatusBar />
     </div>
+    <SettingsModal />
+    </>
   )
 }
