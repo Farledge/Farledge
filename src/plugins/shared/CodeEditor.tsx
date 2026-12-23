@@ -122,6 +122,7 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
   /** Survives StrictMode's mount/unmount/mount so a pending reveal is not lost. */
   const appliedRevealRef = useRef<PendingReveal | null>(null)
   const [languageReady, setLanguageReady] = useState(false)
+  const [mountError, setMountError] = useState<string | null>(null)
 
   // Subtle annotated-line tint: only reconfigured when this file's ranges change.
   const annotations = useAnnotations()
@@ -144,6 +145,7 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
     let view: EditorView | null = null
     const root = tab.root
     const tabId = tab.id
+    setMountError(null)
 
     const mount = (language: Extension) => {
       if (cancelled || !containerRef.current) return
@@ -217,6 +219,11 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
         return [] as Extension
       })
       .then(mount)
+      .catch((error) => {
+        console.error('[farledge] editor failed to mount', error)
+        if (cancelled) return
+        setMountError(error instanceof Error ? error.message : String(error))
+      })
 
     return () => {
       cancelled = true
@@ -283,9 +290,14 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
   return (
     <div className="relative h-full w-full">
       <div ref={containerRef} className="h-full w-full overflow-hidden" />
-      {!languageReady && (
+      {!languageReady && !mountError && (
         <div className="absolute inset-0 flex items-center justify-center text-xs text-faint">
           Loading editor…
+        </div>
+      )}
+      {mountError && (
+        <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-xs text-danger">
+          Could not open the editor: {mountError}
         </div>
       )}
     </div>

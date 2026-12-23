@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Eye,
   FileCode,
   FileWarning,
   Image as ImageIcon,
@@ -157,7 +156,6 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
   }
 
   const shortcutSave = shortcutLabel('Mod+S')
-  const shortcutMode = shortcutLabel('Mod+E')
 
   if (isEditing) {
     return (
@@ -190,15 +188,6 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
               className="icon-button h-7 w-7"
             >
               <MessageSquarePlus size={13} />
-            </button>
-            <button
-              type="button"
-              title={`Preview SVG (${shortcutMode})`}
-              onClick={() => ctx.tabs.toggleMode(tab.id)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-            >
-              <Eye size={13} />
-              Preview
             </button>
             <button
               type="button"
@@ -318,15 +307,6 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
             className="icon-button h-7 w-7"
           >
             <MessageSquarePlus size={13} />
-          </button>
-          <button
-            type="button"
-            title={`Edit SVG source (${shortcutMode})`}
-            onClick={() => ctx.tabs.toggleMode(tab.id)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-          >
-            <FileCode size={13} />
-            Edit / Source
           </button>
         </div>
       </div>

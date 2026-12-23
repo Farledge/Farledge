@@ -7,7 +7,6 @@ import {
   FileWarning,
   LoaderCircle,
   MessageSquarePlus,
-  Pencil,
   Save,
   Search,
   Table2,
@@ -151,7 +150,6 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
 
   const isEditing = tab.mode === 'edit'
   const shortcutSave = shortcutLabel('Mod+S')
-  const shortcutMode = shortcutLabel('Mod+E')
   const rowCount = dataRows.length
   const visibleRows = processedRows.slice(0, visibleCount)
 
@@ -194,15 +192,6 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
               className="icon-button h-7 w-7"
             >
               <MessageSquarePlus size={13} />
-            </button>
-            <button
-              type="button"
-              title={`Back to table view (${shortcutMode})`}
-              onClick={() => ctx.tabs.toggleMode(tab.id)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-            >
-              <Table2 size={13} />
-              Table
             </button>
             <button
               type="button"
@@ -309,15 +298,6 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
             className="icon-button h-7 w-7"
           >
             <MessageSquarePlus size={13} />
-          </button>
-          <button
-            type="button"
-            title={`Edit source (${shortcutMode})`}
-            onClick={() => ctx.tabs.toggleMode(tab.id)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-          >
-            <Pencil size={13} />
-            Edit
           </button>
         </div>
       </div>

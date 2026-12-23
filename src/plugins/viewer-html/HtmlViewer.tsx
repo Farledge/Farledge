@@ -1,12 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
-  Eye,
   FileWarning,
   Globe,
   LoaderCircle,
   MessageSquarePlus,
   Monitor,
-  Pencil,
   RotateCw,
   Save,
   ShieldCheck,
@@ -127,7 +125,6 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
 
   const isEditing = tab.mode === 'edit'
   const shortcutSave = shortcutLabel('Mod+S')
-  const shortcutMode = shortcutLabel('Mod+E')
   const draft = tab.dirty ? ctx.tabs.getDraft(tab.id, tab.root) : undefined
   const source = draft ?? tab.content ?? ''
 
@@ -162,15 +159,6 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
               className="icon-button h-7 w-7"
             >
               <MessageSquarePlus size={13} />
-            </button>
-            <button
-              type="button"
-              title={`Preview HTML (${shortcutMode})`}
-              onClick={() => ctx.tabs.toggleMode(tab.id)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-            >
-              <Eye size={13} />
-              Preview
             </button>
             <button
               type="button"
@@ -291,15 +279,6 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
             className="icon-button h-7 w-7"
           >
             <MessageSquarePlus size={13} />
-          </button>
-          <button
-            type="button"
-            title={`Edit HTML source (${shortcutMode})`}
-            onClick={() => ctx.tabs.toggleMode(tab.id)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.05] px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.09] hover:text-text"
-          >
-            <Pencil size={13} />
-            Edit
           </button>
         </div>
       </div>

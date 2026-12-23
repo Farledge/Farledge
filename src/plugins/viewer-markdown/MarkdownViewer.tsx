@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Eye, FileWarning, LoaderCircle, MessageSquarePlus, Pencil, Save } from 'lucide-react'
+import { FileWarning, LoaderCircle, MessageSquarePlus } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import { openExternalUrl, readTextFile } from '../../core/ipc/fs'
 import { FileNotice } from '../shared/FileNotice'
@@ -120,8 +120,6 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
   const isEditing = tab.mode === 'edit'
   const draft = tab.dirty ? ctx.tabs.getDraft(tab.id) : undefined
   const source = draft ?? tab.content ?? ''
-  const shortcutSave = shortcutLabel('Mod+S')
-  const shortcutMode = shortcutLabel('Mod+E')
 
   return (
     <div className="relative flex h-full w-full flex-col bg-app">
@@ -147,27 +145,6 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
           >
             <MessageSquarePlus size={12.5} />
           </button>
-          <button
-            type="button"
-            title={`Switch to ${isEditing ? 'Read' : 'Edit'} mode (${shortcutMode})`}
-            onClick={() => ctx.tabs.toggleMode(tab.id)}
-            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-white/[0.06] hover:text-text"
-          >
-            {isEditing ? <Eye size={13} /> : <Pencil size={13} />}
-            {isEditing ? 'Read' : 'Edit'}
-          </button>
-          {isEditing && (
-            <button
-              type="button"
-              disabled={!tab.dirty}
-              title={`Save (${shortcutSave})`}
-              onClick={() => void ctx.tabs.saveTab(tab.id)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-accent/15 px-2.5 py-1 text-[11.5px] font-medium text-accent transition-colors enabled:hover:bg-accent/25 disabled:cursor-default disabled:bg-transparent disabled:text-faint"
-            >
-              <Save size={13} />
-              Save
-            </button>
-          )}
         </div>
       </div>
 

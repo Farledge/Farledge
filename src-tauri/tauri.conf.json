@@ -26,7 +26,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: farledge-media: http://farledge-media.localhost; media-src 'self' blob: farledge-media: http://farledge-media.localhost; frame-src 'self' blob: data:; worker-src 'self' blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost farledge-media: http://farledge-media.localhost"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: farledge-media: http://farledge-media.localhost; media-src 'self' blob: farledge-media: http://farledge-media.localhost; frame-src 'self' blob: data:; worker-src 'self' blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost farledge-media: http://farledge-media.localhost",
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
