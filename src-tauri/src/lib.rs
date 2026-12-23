@@ -1,6 +1,7 @@
 mod commands;
 pub mod ipc_control;
 
+use commands::media::{self, MediaRootsState};
 use commands::pty::{self, PtyState};
 use commands::watcher::{self, WatcherState};
 use tauri::Manager;
@@ -12,7 +13,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(WatcherState::default())
         .manage(PtyState::default())
+        .manage(MediaRootsState::default())
         .manage(ipc_control::ControlState::default())
+        .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
+            media::handle_media_request(ctx.app_handle(), request, responder);
+        })
         .invoke_handler(tauri::generate_handler![
             commands::fs::list_dir,
             commands::fs::read_text_file,
@@ -24,6 +29,8 @@ pub fn run() {
             commands::watcher::watch_project,
             commands::watcher::unwatch_project,
             commands::watcher::set_watcher_ignore_patterns,
+            commands::media::register_media_root,
+            commands::media::unregister_media_root,
             commands::system::canonicalize_root,
             commands::system::open_external,
             commands::system::reveal_in_folder,
@@ -58,6 +65,9 @@ pub fn run() {
                 }
                 if let Some(state) = window.try_state::<PtyState>() {
                     pty::cleanup_window_ptys(&state, &label);
+                }
+                if let Some(state) = window.try_state::<MediaRootsState>() {
+                    media::cleanup_window_media_roots(&state, &label);
                 }
             }
         })

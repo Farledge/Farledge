@@ -4,7 +4,9 @@ import {
   canonicalizeRoot,
   createWindow,
   listenFsChanged,
+  registerMediaRoot,
   setWatcherIgnorePatterns,
+  unregisterMediaRoot,
   unwatchProject,
   watchProject,
 } from '../ipc/fs'
@@ -86,6 +88,12 @@ interface ProjectScopeConfig {
 const watchReleases = new Map<string, Promise<void>>()
 
 /**
+ * Pending media-root releases by root, so reopening a project waits for the
+ * previous scope's unregister before registering the root again.
+ */
+const mediaRootReleases = new Map<string, Promise<void>>()
+
+/**
  * Disposable per-project Cordis scope. Everything it starts (the Rust watcher
  * and the Tauri event subscription) is owned by `ctx.effect` and torn down
  * automatically when its fiber is disposed (project close or window unload).
@@ -142,6 +150,37 @@ const projectScope = {
         if (watchReleases.get(root) === release) watchReleases.delete(root)
       }
     }, `project-watch(${root})`)
+
+    // Media streaming is independent of the watcher: register the canonical
+    // root even if watching the project fails, and remove it on project close.
+    ctx.effect(() => {
+      let disposed = false
+      const registration = (async () => {
+        await mediaRootReleases.get(root)
+        if (disposed) return null
+        try {
+          return await registerMediaRoot(root)
+        } catch (error) {
+          if (!disposed) console.error('[farledge] failed to register media root', error)
+          return null
+        }
+      })()
+
+      return async () => {
+        disposed = true
+        const release = registration.then(async (canonical) => {
+          if (canonical === null) return
+          try {
+            await unregisterMediaRoot(canonical)
+          } catch (error) {
+            console.error('[farledge] failed to unregister media root', error)
+          }
+        })
+        mediaRootReleases.set(root, release)
+        await release
+        if (mediaRootReleases.get(root) === release) mediaRootReleases.delete(root)
+      }
+    }, `project-media-root(${root})`)
   },
 }
 

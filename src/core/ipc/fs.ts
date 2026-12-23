@@ -120,6 +120,28 @@ export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>('open_external_url', { url })
 }
 
+/** Allow `farledge-media://` to stream files inside a canonical project root. */
+export function registerMediaRoot(root: string): Promise<string> {
+  return invoke<string>('register_media_root', { root })
+}
+
+export function unregisterMediaRoot(root: string): Promise<void> {
+  return invoke<void>('unregister_media_root', { root })
+}
+
+/**
+ * Build a streaming URL served by the Rust `farledge-media` URI scheme.
+ * `rev` busts media caches when the file changes on disk.
+ */
+export function buildMediaUrl(root: string, path: string, rev?: number): string {
+  const isWindows = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent)
+  const base = isWindows
+    ? 'http://farledge-media.localhost/stream'
+    : 'farledge-media://localhost/stream'
+  const query = `root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`
+  return rev === undefined ? `${base}?${query}` : `${base}?${query}&rev=${rev}`
+}
+
 export function createWindow(initialRoot: string | null): Promise<string> {
   return invoke<string>('create_window', { initialRoot })
 }

@@ -7,13 +7,12 @@ const IMAGE_EXTENSIONS = new Set([
   'jpeg',
   'gif',
   'webp',
-  'svg',
   'bmp',
   'ico',
   'avif',
 ])
 
-const handler: FileHandler = {
+const imageHandler: FileHandler = {
   id: 'image',
   label: 'Image',
   priority: 40,
@@ -26,10 +25,31 @@ const handler: FileHandler = {
   },
 }
 
+const svgHandler: FileHandler = {
+  id: 'svg',
+  label: 'SVG',
+  priority: 45,
+  canEdit: true,
+  match(entry) {
+    return !!entry.extension && entry.extension.toLowerCase() === 'svg'
+  },
+  loadViewer() {
+    return import('./SvgViewer').then((module) => ({ default: module.SvgViewer }))
+  },
+}
+
 export const imagePlugin = {
   name: 'farledge/viewer-image',
   inject: ['fileHandlers'],
   apply(ctx: Context) {
-    ctx.fileHandlers.register(handler)
+    ctx.fileHandlers.register(imageHandler)
+  },
+}
+
+export const svgPlugin = {
+  name: 'farledge/viewer-svg',
+  inject: ['fileHandlers'],
+  apply(ctx: Context) {
+    ctx.fileHandlers.register(svgHandler)
   },
 }

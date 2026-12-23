@@ -19,8 +19,12 @@ import { gitPlugin } from './plugins/git'
 import { diffPlugin } from './plugins/diff'
 import { terminalPlugin } from './plugins/terminal'
 import { markdownPlugin } from './plugins/viewer-markdown'
-import { imagePlugin } from './plugins/viewer-image'
+import { imagePlugin, svgPlugin } from './plugins/viewer-image'
 import { codePlugin } from './plugins/viewer-code'
+import { pdfPlugin } from './plugins/viewer-pdf'
+import { mediaPlugin } from './plugins/viewer-media'
+import { tablePlugin } from './plugins/viewer-table'
+import { htmlPlugin } from './plugins/viewer-html'
 import { fallbackPlugin } from './plugins/viewer-fallback'
 import { reviewPlugin } from './plugins/review'
 import { App } from './App'
@@ -47,6 +51,11 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(terminalPlugin)
   await ctx.plugin(markdownPlugin)
   await ctx.plugin(imagePlugin)
+  await ctx.plugin(svgPlugin)
+  await ctx.plugin(pdfPlugin)
+  await ctx.plugin(mediaPlugin)
+  await ctx.plugin(tablePlugin)
+  await ctx.plugin(htmlPlugin)
   await ctx.plugin(codePlugin)
   await ctx.plugin(fallbackPlugin)
   await ctx.plugin(reviewPlugin)
