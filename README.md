@@ -16,6 +16,7 @@ M1–M4 deliver the foundation, the multi-format file workbench, Git & diff supp
 - **Cordis microkernel (`src/core/`)**: root context with `workspace`, `git`, `terminal`, `fileHandlers`, `uiSlots`, `commands` and `tabs` services. Multiple projects can be open at once in one window, each with its own disposable project scope fiber (watcher + event subscription owned by `ctx.effect`). Services keep per-project buckets so switching projects is instant and preserves tabs/drafts, Git status/log, explorer tree cache, and live terminal sessions; closing a project cleans up only that project. Multi-window mode gives each native window its own Cordis + React runtime. Plugins are registered statically; heavy modules are loaded via dynamic `import()`.
 - **Shell (`src/App.tsx`)**: compact project bar (project pills with unsaved dots, per-project close, open-in-new-window, New Window), activity rail (Files, Source Control), resizable sidebar, tab bar (file and diff tabs), `Suspense` + error boundary viewer host, lazy-mounted keep-alive bottom panel (resizable, persisted height), status bar (branch item, save state, Terminal toggle), dynamic window title, and an empty state with recent projects (open here or in a new window).
 - **Plugins (`src/plugins/`)**: Explorer tree with Git status badges and per-project tree/scroll cache, Source Control sidebar (staged/unstaged/untracked/conflict groups, commit box, recent commits), lazy `@codemirror/merge` diff viewer (Side by Side / Unified, collapse unchanged, binary/oversized notices, Open File), lazy `@xterm/xterm` terminal panel (kept-alive multi-tab sessions across projects, fit/resize, exit banner with Restart/Close), Markdown preview + CodeMirror edit, Image viewer, CodeMirror code viewer/editor, and a fallback metadata card.
+- **Review annotations (`src/plugins/review/`)**: attach inline notes to a file, Markdown preview, or diff line range with `Cmd/Ctrl+Shift+M` (or the Annotate icon in Code, Markdown and Diff toolbars); notes persist per project in `localStorage`, highlight annotated lines subtly in the editor, show a quiet status-bar count, and live in the **Review** sidebar where they can be edited, deleted, or copied as an agent-ready Markdown prompt or structured JSON. `farledge context --json` also reports `annotationCount` for the active project.
 
 V1 is feature-complete. AI features, WebGL terminal addon, split-pane terminals, cross-window tab drag-and-drop, and dynamic third-party plugins are intentionally out of scope.
 
@@ -39,6 +40,24 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
+## CLI & Agent Integration
+
+A running Farledge instance exposes a local Unix control socket (mode `0600` inside an owner-only `0700` directory) for read-only context inspection and UI navigation. The same `farledge` binary doubles as the CLI:
+
+```sh
+farledge open src/main.tsx:42 --json       # open a file, jump to line 42 (or :10-25)
+farledge open README.md --line 10 --end-line 20 --project .
+farledge diff src/core/services/tabs.ts --staged
+farledge reveal src/lib/path.ts            # expand ancestors + select in Explorer
+farledge reveal src/lib/path.ts --os       # reveal in the OS file manager
+farledge context --with-text --json        # active project, tabs, active tab selection
+farledge ping --json
+```
+
+- **Socket path**: `FARLEDGE_SOCKET` if set, otherwise `$XDG_RUNTIME_DIR/farledge/control.sock`, otherwise `/tmp/farledge-<uid>/control.sock`. Terminals opened inside Farledge inherit `FARLEDGE_SOCKET`, so agents launched there automatically target the right instance.
+- **Surface**: only `ping`, `context`, `open`, `diff`, and `reveal` (no shell execution, no file writes/deletes). Paths are canonicalized and must stay inside the project root.
+- **Output & exit codes**: pass `--json` for machine-readable output (errors print `{"ok":false,"error":"..."}` on stdout). Exit `0` = success, `1` = runtime error (not running / timeout / rejected path), `2` = CLI usage error. Run `farledge help` for all options and examples.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -48,6 +67,9 @@ cargo check --manifest-path src-tauri/Cargo.toml
 | `Cmd/Ctrl+W` | Close active tab |
 | `Cmd/Ctrl+E` | Toggle Read / Edit mode |
 | `Cmd/Ctrl+Enter` | Commit staged changes (inside commit message box) |
+| `Cmd/Ctrl+Shift+C` | Copy reference (`@path:L…`) for the active file/selection |
+| `Cmd/Ctrl+Shift+Alt+C` | Copy selection with path as a Markdown snippet |
+| `Cmd/Ctrl+Shift+M` | Add a review note at the current selection / line |
 | ``Cmd/Ctrl+` `` | Toggle integrated terminal (keeps sessions alive) |
 | `Cmd/Ctrl+Shift+N` | Open a new native window |
 

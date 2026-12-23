@@ -1,4 +1,5 @@
 mod commands;
+pub mod ipc_control;
 
 use commands::pty::{self, PtyState};
 use commands::watcher::{self, WatcherState};
@@ -11,6 +12,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(WatcherState::default())
         .manage(PtyState::default())
+        .manage(ipc_control::ControlState::default())
         .invoke_handler(tauri::generate_handler![
             commands::fs::list_dir,
             commands::fs::read_text_file,
@@ -39,7 +41,14 @@ pub fn run() {
             commands::pty::pty_kill,
             commands::pty::pty_kill_for_cwd,
             commands::system::create_window,
+            ipc_control::control_reply,
         ])
+        .setup(|app| {
+            if let Err(err) = ipc_control::start_control_server(app.handle().clone()) {
+                eprintln!("[farledge] local control server unavailable: {err}");
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
@@ -51,6 +60,11 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Farledge");
+        .build(tauri::generate_context!())
+        .expect("error while building Farledge")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                ipc_control::cleanup_control_socket(app_handle);
+            }
+        });
 }

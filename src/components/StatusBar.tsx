@@ -108,6 +108,16 @@ export function StatusBar() {
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
+        {tabs.notice && (
+          <span
+            key={tabs.notice}
+            title={tabs.notice}
+            className="animate-fade-in inline-flex max-w-[280px] shrink-0 items-center gap-1 truncate rounded-md bg-white/[0.05] px-2 py-0.5 text-[calc(10.5px*var(--ui-scale,1))] text-muted"
+          >
+            <Check size={10.5} className="shrink-0 text-success/80" />
+            <span className="truncate">{tabs.notice}</span>
+          </span>
+        )}
         {rightItems.map((item) => {
           const ItemComponent = item.component
           return (

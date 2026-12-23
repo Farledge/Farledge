@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Context } from 'cordis'
 import { basicSetup } from 'codemirror'
 import { indentWithTab } from '@codemirror/commands'
-import { Compartment, EditorState, type Extension } from '@codemirror/state'
+import { Compartment, EditorState, Transaction, type Extension } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
-import type { Tab } from '../../core/services/tabs'
+import type { PendingReveal, Tab } from '../../core/services/tabs'
+import { useAnnotations } from '../../core/hooks/useCordis'
+import { normalizeRefPath } from '../../lib/contextFormat'
+import { annotationLineHighlight, type AnnotationLineRange } from './annotationHighlight'
 import { farledgeEditorExtensions } from './editorTheme'
 import { loadLanguageExtension } from './languages'
 import { detectLineEnding, withLineEnding, type LineEnding } from './lineEndings'
+import { selectionFromView } from './selection'
 
 export interface CodeEditorProps {
   ctx: Context
@@ -16,6 +20,80 @@ export interface CodeEditorProps {
   initialContent: string
   readOnly?: boolean
   wrap?: boolean
+}
+
+/**
+ * Replace the document with the smallest single change between the current
+ * text and `target` (both normalized to `\n`). CodeMirror stores `\n`-joined
+ * lines internally, so offsets line up 1:1 with `doc.sliceString(..., '\n')`.
+ */
+function applyExternalReload(
+  view: EditorView,
+  target: string,
+  applyingRef: { current: boolean },
+): void {
+  const doc = view.state.doc
+  const current = doc.sliceString(0, doc.length, '\n')
+  if (current === target) return
+  let start = 0
+  const minLength = Math.min(current.length, target.length)
+  while (
+    start < minLength &&
+    current.charCodeAt(start) === target.charCodeAt(start)
+  ) {
+    start += 1
+  }
+  let currentEnd = current.length
+  let targetEnd = target.length
+  while (
+    currentEnd > start &&
+    targetEnd > start &&
+    current.charCodeAt(currentEnd - 1) === target.charCodeAt(targetEnd - 1)
+  ) {
+    currentEnd -= 1
+    targetEnd -= 1
+  }
+  const insert = target.slice(start, targetEnd)
+  const scroller = view.scrollDOM
+  const scrollTop = scroller.scrollTop
+  const scrollLeft = scroller.scrollLeft
+  applyingRef.current = true
+  try {
+    view.dispatch({
+      changes: { from: start, to: currentEnd, insert },
+      annotations: Transaction.remote.of(true),
+    })
+  } finally {
+    applyingRef.current = false
+  }
+  if (scroller.scrollTop !== scrollTop) scroller.scrollTop = scrollTop
+  if (scroller.scrollLeft !== scrollLeft) scroller.scrollLeft = scrollLeft
+}
+
+/**
+ * Select a 1-based line or inclusive line range and center it in the viewport.
+ * Only the selection changes; the document and dirty state are untouched.
+ */
+export function revealRangeInView(
+  view: EditorView,
+  startLine: number,
+  endLine?: number,
+): void {
+  const doc = view.state.doc
+  const clampLine = (value: number): number => {
+    if (!Number.isFinite(value)) return 1
+    return Math.max(1, Math.min(doc.lines, Math.trunc(value)))
+  }
+  const first = clampLine(startLine)
+  const last = endLine === undefined ? first : Math.max(first, clampLine(endLine))
+  const fromLine = doc.line(first)
+  const fromPos = fromLine.from
+  const toPos = last > first ? doc.line(last).to : fromLine.to
+  view.dispatch({
+    selection: { anchor: fromPos, head: toPos },
+    effects: EditorView.scrollIntoView(fromPos, { y: 'center' }),
+  })
+  view.focus()
 }
 
 /**
@@ -28,8 +106,11 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const wrapCompartmentRef = useRef<Compartment | null>(null)
+  const annotationCompartmentRef = useRef<Compartment | null>(null)
   const wrapRef = useRef(wrap)
   wrapRef.current = wrap
+  const tabRef = useRef(tab)
+  tabRef.current = tab
   /**
    * CodeMirror drops the original line breaks, so text read back from it is
    * joined with the file's own ending. The baseline uses the same ending, which
@@ -37,33 +118,63 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
    */
   const lineEndingRef = useRef<LineEnding>('\n')
   const baselineRef = useRef<string>('')
+  const applyingExternalRef = useRef(false)
+  /** Survives StrictMode's mount/unmount/mount so a pending reveal is not lost. */
+  const appliedRevealRef = useRef<PendingReveal | null>(null)
   const [languageReady, setLanguageReady] = useState(false)
+
+  // Subtle annotated-line tint: only reconfigured when this file's ranges change.
+  const annotations = useAnnotations()
+  const fileAnnotationRanges = useMemo<readonly AnnotationLineRange[]>(() => {
+    if (annotations.root !== tab.root) return []
+    const relativePath = normalizeRefPath(tab.relativePath)
+    return annotations.items
+      .filter((item) => item.relativePath === relativePath)
+      .map((item) => ({ startLine: item.startLine, endLine: item.endLine }))
+  }, [annotations.root, annotations.items, tab.root, tab.relativePath])
+  const annotationKey = fileAnnotationRanges
+    .map((range) => `${range.startLine}-${range.endLine}`)
+    .join(',')
+  const annotationRangesRef = useRef(fileAnnotationRanges)
+  annotationRangesRef.current = fileAnnotationRanges
 
   // Mount once per tab/mode (parent supplies a key); capture initial props.
   useEffect(() => {
     let cancelled = false
     let view: EditorView | null = null
-    const startText = ctx.tabs.getDraft(tab.id) ?? initialContent
-    const baseline = tab.content ?? initialContent
-    lineEndingRef.current = detectLineEnding(baseline) ?? detectLineEnding(startText) ?? '\n'
-    baselineRef.current = withLineEnding(baseline, lineEndingRef.current)
+    const root = tab.root
+    const tabId = tab.id
 
     const mount = (language: Extension) => {
       if (cancelled || !containerRef.current) return
+      const latestTab = ctx.tabs.getTab(tabId, root) ?? tabRef.current
+      const latestContent = latestTab.content ?? initialContent
+      const seed = ctx.tabs.getDraft(tabId, root) ?? latestContent
+      lineEndingRef.current =
+        detectLineEnding(latestContent) ?? detectLineEnding(seed) ?? '\n'
+      baselineRef.current = withLineEnding(latestContent, lineEndingRef.current)
       const wrapCompartment = new Compartment()
       wrapCompartmentRef.current = wrapCompartment
+      const annotationCompartment = new Compartment()
+      annotationCompartmentRef.current = annotationCompartment
+      const initialAnnotationRanges = ctx.annotations
+        .getForFile(root, tab.relativePath)
+        .map((item) => ({ startLine: item.startLine, endLine: item.endLine }))
       const extensions: Extension[] = [
         basicSetup,
         ...farledgeEditorExtensions,
         language,
         wrapCompartment.of(wrapRef.current ? EditorView.lineWrapping : []),
+        annotationCompartment.of(annotationLineHighlight(initialAnnotationRanges)),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return
+          if (applyingExternalRef.current) return
+          if (update.transactions.some((tr) => tr.annotation(Transaction.remote))) return
           const { doc } = update.state
           const text = doc.sliceString(0, doc.length, lineEndingRef.current)
-          ctx.tabs.setDraft(tab.id, text)
+          ctx.tabs.setDraft(tabId, text, root)
           const dirty = text !== baselineRef.current
-          ctx.tabs.setDirty(tab.id, dirty)
+          ctx.tabs.setDirty(tabId, dirty, root)
         }),
       ]
       if (readOnly) {
@@ -72,10 +183,31 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
         extensions.push(keymap.of([indentWithTab]))
       }
       view = new EditorView({
-        state: EditorState.create({ doc: startText, extensions }),
+        state: EditorState.create({ doc: seed, extensions }),
         parent: containerRef.current,
       })
       viewRef.current = view
+      ctx.tabs.setSelectionProvider(
+        tabId,
+        () => {
+          const current = viewRef.current
+          return current ? selectionFromView(current) : null
+        },
+        root,
+      )
+      ctx.tabs.setRevealHandler(
+        tabId,
+        (startLine, endLine) => {
+          const current = viewRef.current
+          if (current) revealRangeInView(current, startLine, endLine)
+        },
+        root,
+      )
+      const pendingReveal = ctx.tabs.consumePendingReveal(tabId, root)
+      if (pendingReveal) appliedRevealRef.current = pendingReveal
+      if (appliedRevealRef.current) {
+        revealRangeInView(view, appliedRevealRef.current.startLine, appliedRevealRef.current.endLine)
+      }
       setLanguageReady(true)
     }
 
@@ -91,10 +223,13 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
       view?.destroy()
       viewRef.current = null
       wrapCompartmentRef.current = null
+      annotationCompartmentRef.current = null
+      ctx.tabs.setSelectionProvider(tabId, null, root)
+      ctx.tabs.setRevealHandler(tabId, null, root)
     }
     // The editor is created once per mount; tab.id/mode changes are keyed by the parent.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, readOnly])
+  }, [tab.id, tab.root, readOnly])
 
   // Reconfigure word wrap in place so drafts, selection and undo history survive.
   useEffect(() => {
@@ -106,7 +241,18 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
     })
   }, [wrap])
 
-  // When a save updates the baseline, re-evaluate dirty against the live document.
+  // Reconfigure annotated-line decorations only when this file's ranges change.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const view = viewRef.current
+    const compartment = annotationCompartmentRef.current
+    if (!view || !compartment) return
+    view.dispatch({
+      effects: compartment.reconfigure(annotationLineHighlight(annotationRangesRef.current)),
+    })
+  }, [annotationKey])
+
+  // Sync disk changes (save, external reload, Keep Mine) without remounting.
   useEffect(() => {
     if (tab.content === undefined) return
     // Content without line breaks says nothing about the ending; keep the known one.
@@ -114,12 +260,25 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
     baselineRef.current = withLineEnding(tab.content, lineEndingRef.current)
     const view = viewRef.current
     if (!view) return
-    const { doc } = view.state
-    const text = doc.sliceString(0, doc.length, lineEndingRef.current)
-    const dirty = text !== baselineRef.current
-    if (dirty) ctx.tabs.setDraft(tab.id, text)
-    ctx.tabs.setDirty(tab.id, dirty)
-  }, [tab.content, tab.id, ctx])
+
+    if (tab.dirty) {
+      // Never discard the user's unsaved edits; only re-evaluate dirty against
+      // the new baseline (e.g. after Keep Mine rebases onto disk content).
+      const { doc } = view.state
+      const text = doc.sliceString(0, doc.length, lineEndingRef.current)
+      const dirty = text !== baselineRef.current
+      if (dirty) ctx.tabs.setDraft(tab.id, text, tab.root)
+      ctx.tabs.setDirty(tab.id, dirty, tab.root)
+      return
+    }
+
+    applyExternalReload(
+      view,
+      withLineEnding(tab.content, '\n'),
+      applyingExternalRef,
+    )
+    ctx.tabs.setDirty(tab.id, false, tab.root)
+  }, [tab.content, tab.externalRevision, tab.dirty, tab.id, tab.root, ctx])
 
   return (
     <div className="relative h-full w-full">

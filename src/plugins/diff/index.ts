@@ -12,6 +12,10 @@ export interface DiffTabMeta {
   section: GitDiffSection
 }
 
+export interface ConflictDiffMeta {
+  sourceTabId: string
+}
+
 export function diffSectionLabel(section: GitDiffSection): string {
   switch (section) {
     case 'staged':
@@ -69,6 +73,25 @@ export function openDiffTab(
   })
 }
 
+/** Open or activate a side-by-side comparison for an external-change conflict. */
+export function openConflictDiffTab(ctx: Context, sourceTab: Tab): string {
+  const meta: ConflictDiffMeta = { sourceTabId: sourceTab.id }
+  return ctx.tabs.openCustom({
+    id: `conflict:${sourceTab.root}:${sourceTab.path}`,
+    root: sourceTab.root,
+    handlerId: 'conflict-diff',
+    path: sourceTab.path,
+    relativePath: sourceTab.relativePath,
+    name: sourceTab.name,
+    extension: sourceTab.extension,
+    kind: 'conflict-diff',
+    meta,
+    badge: 'Conflict',
+    badgeTone: 'danger',
+    tooltip: `${sourceTab.relativePath} · Conflict Compare`,
+  })
+}
+
 const handler: FileHandler = {
   id: 'diff',
   label: 'Diff',
@@ -89,10 +112,41 @@ const handler: FileHandler = {
   },
 }
 
+const conflictHandler: FileHandler = {
+  id: 'conflict-diff',
+  label: 'Conflict',
+  priority: 0,
+  canEdit: false,
+  isFile: false,
+  icon: GitCompare as ComponentType<HandlerIconProps>,
+  iconClassName: 'text-danger',
+  statusLabel() {
+    return 'Conflict'
+  },
+  match() {
+    return false
+  },
+  loadViewer() {
+    return import('./ConflictDiffViewer').then((module) => ({
+      default: module.ConflictDiffViewer,
+    }))
+  },
+}
+
 export const diffPlugin = {
   name: 'farledge/diff',
-  inject: ['fileHandlers'],
+  inject: ['fileHandlers', 'commands', 'tabs'],
   apply(ctx: Context) {
     ctx.fileHandlers.register(handler)
+    ctx.fileHandlers.register(conflictHandler)
+    ctx.commands.register({
+      id: 'tabs.compareExternal',
+      title: 'Compare with Disk',
+      run: () => {
+        const tab = ctx.tabs.getActiveTab()
+        if (!tab || tab.kind !== 'file') return
+        openConflictDiffTab(ctx, tab)
+      },
+    })
   },
 }

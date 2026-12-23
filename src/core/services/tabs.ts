@@ -56,12 +56,37 @@ export interface OpenCustomTabOptions {
   mode?: TabMode
 }
 
+export interface TabSelection {
+  /** 1-based inclusive start line */
+  startLine: number
+  /** 1-based inclusive end line */
+  endLine: number
+  /** 1-based column of the selection head (optional) */
+  column?: number
+  /** True when the selection range is non-empty */
+  hasSelection: boolean
+  /** Reads the currently selected text on demand */
+  getText: () => string
+}
+
+export type SelectionProvider = () => TabSelection | null
+
+/** A line/range reveal queued until the tab's editor mounts. */
+export interface PendingReveal {
+  startLine: number
+  endLine?: number
+}
+
+export type RevealHandler = (startLine: number, endLine?: number) => void
+
 export interface TabsSnapshot {
   root: string | null
   tabs: Tab[]
   activeTabId: string | null
   saveError: string | null
   lastSavedAt: number | null
+  /** Transient status-bar notice (e.g. keyboard-shortcut confirmation). */
+  notice: string | null
   /** Unsaved tab count per open project root (for project pills). */
   dirtyCounts: ReadonlyMap<string, number>
 }
@@ -71,6 +96,12 @@ interface ProjectTabBucket {
   activeTabId: string | null
   /** Latest unsaved editor text per tab id. Deliberately outside reactive snapshots. */
   drafts: Map<string, string>
+  /** On-demand selection readers per tab id. Deliberately outside reactive snapshots. */
+  selectionProviders: Map<string, SelectionProvider>
+  /** Pending line/range reveals for editors that have not mounted yet. */
+  pendingReveals: Map<string, PendingReveal>
+  /** Live line/range reveal handlers registered by mounted editors. */
+  revealHandlers: Map<string, RevealHandler>
   /** Timestamps of recent in-app writes, whose watcher echoes need a content check. */
   selfWrites: Map<string, number>
   saveError: string | null
@@ -86,6 +117,7 @@ const EMPTY_SNAPSHOT: TabsSnapshot = {
   activeTabId: null,
   saveError: null,
   lastSavedAt: null,
+  notice: null,
   dirtyCounts: EMPTY_DIRTY_COUNTS,
 }
 
@@ -98,6 +130,9 @@ function createBucket(): ProjectTabBucket {
     tabs: [],
     activeTabId: null,
     drafts: new Map(),
+    selectionProviders: new Map(),
+    pendingReveals: new Map(),
+    revealHandlers: new Map(),
     selfWrites: new Map(),
     saveError: null,
     lastSavedAt: null,
@@ -114,6 +149,9 @@ export class TabService extends Service {
   private readonly notifier = new SnapshotNotifier('tabs')
   /** Last save per project + tab; writes run concurrently in Rust, so chain them here. */
   private readonly pendingSaves = new Map<string, Promise<boolean>>()
+  /** Transient status-bar notice; deliberately global and cleared by a timer. */
+  private notice: string | null = null
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(ctx: Context) {
     super(ctx, 'tabs')
@@ -134,6 +172,14 @@ export class TabService extends Service {
         offChange()
       }
     }, 'tabs:follow-workspace')
+    this.host.effect(() => {
+      return () => {
+        if (this.noticeTimer !== null) {
+          clearTimeout(this.noticeTimer)
+          this.noticeTimer = null
+        }
+      }
+    }, 'tabs:notice-timer')
   }
 
   // ---- reactive state -----------------------------------------------------
@@ -157,9 +203,26 @@ export class TabService extends Service {
       activeTabId: active?.activeTabId ?? null,
       saveError: active?.saveError ?? null,
       lastSavedAt: active?.lastSavedAt ?? null,
+      notice: this.notice,
       dirtyCounts,
     }
     this.notifier.emit()
+  }
+
+  /** Show a brief status-bar confirmation; the next notice or timer replaces it. */
+  showNotice(message: string, durationMs = 2400): void {
+    if (this.noticeTimer !== null) {
+      clearTimeout(this.noticeTimer)
+      this.noticeTimer = null
+    }
+    this.notice = message
+    this.commit()
+    this.noticeTimer = setTimeout(() => {
+      this.noticeTimer = null
+      if (this.notice !== message) return
+      this.notice = null
+      this.commit()
+    }, durationMs)
   }
 
   private handleActiveChange(root: string | null): void {
@@ -169,7 +232,12 @@ export class TabService extends Service {
   }
 
   private handleProjectClose(root: string): void {
-    this.buckets.delete(root)
+    const bucket = this.buckets.delete(root)
+    if (bucket) {
+      bucket.selectionProviders.clear()
+      bucket.pendingReveals.clear()
+      bucket.revealHandlers.clear()
+    }
     if (this.activeRoot === root) this.activeRoot = null
     this.commit()
   }
@@ -291,6 +359,78 @@ export class TabService extends Service {
 
   getDraft(id: string, root?: string): string | undefined {
     return this.locateTab(id, root)?.bucket.drafts.get(id)
+  }
+
+  /**
+   * Register (or clear) the on-demand selection reader for a tab. Kept outside
+   * reactive snapshots so cursor movement never triggers React renders.
+   */
+  setSelectionProvider(
+    id: string,
+    provider: SelectionProvider | null,
+    root?: string,
+  ): void {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    if (provider) located.bucket.selectionProviders.set(id, provider)
+    else located.bucket.selectionProviders.delete(id)
+  }
+
+  /** Read the live selection for a tab (defaults to the active tab). */
+  getSelection(id?: string, root?: string): TabSelection | null {
+    const targetId = id ?? this.getActiveTab()?.id
+    if (!targetId) return null
+    const located = this.locateTab(targetId, root)
+    if (!located) return null
+    const provider = located.bucket.selectionProviders.get(targetId)
+    if (!provider) return null
+    try {
+      return provider()
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Register (or clear) the line/range reveal handler for a mounted editor.
+   * Kept outside reactive snapshots so scrolling/selection never triggers React.
+   */
+  setRevealHandler(id: string, handler: RevealHandler | null, root?: string): void {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    if (handler) located.bucket.revealHandlers.set(id, handler)
+    else located.bucket.revealHandlers.delete(id)
+  }
+
+  /**
+   * Reveal a line/range in a tab. Calls the mounted editor immediately when
+   * available, otherwise queues it so it runs once the editor mounts.
+   */
+  revealLine(id: string, startLine: number, endLine?: number, root?: string): void {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    const { bucket } = located
+    const handler = bucket.revealHandlers.get(id)
+    if (handler) {
+      bucket.pendingReveals.delete(id)
+      try {
+        handler(startLine, endLine)
+      } catch (error) {
+        console.error('[farledge] reveal handler failed', error)
+      }
+    } else {
+      bucket.pendingReveals.set(id, { startLine, endLine })
+    }
+  }
+
+  /** Take (and clear) a pending reveal for a tab that just mounted its editor. */
+  consumePendingReveal(id: string, root?: string): PendingReveal | null {
+    const located = this.locateTab(id, root)
+    if (!located) return null
+    const pending = located.bucket.pendingReveals.get(id)
+    if (!pending) return null
+    located.bucket.pendingReveals.delete(id)
+    return pending
   }
 
   hasDirtyTabs(root?: string): boolean {
@@ -421,6 +561,9 @@ export class TabService extends Service {
     if (currentIndex < 0) return false
     bucket.tabs = bucket.tabs.filter((item) => item.id !== id)
     bucket.drafts.delete(id)
+    bucket.selectionProviders.delete(id)
+    bucket.pendingReveals.delete(id)
+    bucket.revealHandlers.delete(id)
     if (bucket.activeTabId === id) {
       const next = bucket.tabs[Math.min(currentIndex, bucket.tabs.length - 1)]
       bucket.activeTabId = next ? next.id : null
@@ -447,7 +590,12 @@ export class TabService extends Service {
       })
       if (!ok) return
     }
-    for (const tab of others) bucket.drafts.delete(tab.id)
+    for (const tab of others) {
+      bucket.drafts.delete(tab.id)
+      bucket.selectionProviders.delete(tab.id)
+      bucket.pendingReveals.delete(tab.id)
+      bucket.revealHandlers.delete(tab.id)
+    }
     bucket.tabs = bucket.tabs.filter((tab) => tab.id === id)
     bucket.activeTabId = id
     this.commit()
@@ -472,7 +620,12 @@ export class TabService extends Service {
     }
     const activeIndex = bucket.tabs.findIndex((tab) => tab.id === bucket.activeTabId)
     const remaining = bucket.tabs.filter((tab) => !matches(tab.path))
-    for (const tab of affected) bucket.drafts.delete(tab.id)
+    for (const tab of affected) {
+      bucket.drafts.delete(tab.id)
+      bucket.selectionProviders.delete(tab.id)
+      bucket.pendingReveals.delete(tab.id)
+      bucket.revealHandlers.delete(tab.id)
+    }
     bucket.tabs = remaining
     if (bucket.activeTabId && !remaining.some((tab) => tab.id === bucket.activeTabId)) {
       const next =
@@ -484,8 +637,8 @@ export class TabService extends Service {
     return true
   }
 
-  setActive(id: string): void {
-    const located = this.locateTab(id, this.activeRoot ?? undefined)
+  setActive(id: string, root?: string): void {
+    const located = this.locateTab(id, root ?? this.activeRoot ?? undefined)
     if (!located) return
     if (located.bucket.activeTabId === id) return
     located.bucket.activeTabId = id

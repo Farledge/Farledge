@@ -14,6 +14,7 @@ import type { FileHandler } from '../services/fileHandlers'
 import type { GitSnapshot } from '../services/git'
 import type { TerminalSnapshot } from '../services/terminal'
 import type { SettingsSnapshot } from '../services/settings'
+import type { AnnotationsSnapshot } from '../services/annotations'
 
 const CordisContext = createContext<Context | null>(null)
 
@@ -91,5 +92,12 @@ export function useSettings(): SettingsSnapshot {
   const ctx = useCordis()
   const subscribe = useCallback((listener: () => void) => ctx.settings.subscribe(listener), [ctx])
   const getSnapshot = useCallback(() => ctx.settings.getSnapshot(), [ctx])
+  return useServiceSnapshot(subscribe, getSnapshot)
+}
+
+export function useAnnotations(): AnnotationsSnapshot {
+  const ctx = useCordis()
+  const subscribe = useCallback((listener: () => void) => ctx.annotations.subscribe(listener), [ctx])
+  const getSnapshot = useCallback(() => ctx.annotations.getSnapshot(), [ctx])
   return useServiceSnapshot(subscribe, getSnapshot)
 }

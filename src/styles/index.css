@@ -384,6 +384,10 @@
 .cm-editor .cm-line {
   padding-left: 8px;
 }
+.cm-editor .cm-line.cm-farledge-annotated-line {
+  background-color: rgba(110, 168, 254, 0.055);
+  box-shadow: inset 2px 0 0 rgba(110, 168, 254, 0.6);
+}
 .cm-editor .cm-search {
   font-family: var(--font-sans);
 }

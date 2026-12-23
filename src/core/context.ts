@@ -7,6 +7,7 @@ import type { TabService } from './services/tabs'
 import type { GitService } from './services/git'
 import type { TerminalService } from './services/terminal'
 import type { SettingsService } from './services/settings'
+import type { AnnotationService } from './services/annotations'
 
 declare module 'cordis' {
   interface Context {
@@ -18,6 +19,7 @@ declare module 'cordis' {
     git: GitService
     terminal: TerminalService
     settings: SettingsService
+    annotations: AnnotationService
   }
 }
 

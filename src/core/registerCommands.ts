@@ -1,6 +1,11 @@
 import type { Context } from 'cordis'
 import { confirmAction } from './dialog'
 import { pickFolder } from './ipc/fs'
+import {
+  copyToClipboard,
+  formatFileRef,
+  formatSelectionSnippet,
+} from '../lib/contextFormat'
 
 /** Register shell-level commands (open folder, windows, save, close tab, toggle mode). */
 export function registerCoreCommands(ctx: Context): void {
@@ -84,6 +89,46 @@ export function registerCoreCommands(ctx: Context): void {
     shortcut: 'Mod+E',
     run: () => {
       ctx.tabs.toggleActiveMode()
+    },
+  })
+
+  ctx.commands.register({
+    id: 'context.copyReference',
+    title: 'Copy Reference (@path:L…)',
+    shortcut: 'Mod+Shift+C',
+    run: async () => {
+      const tab = ctx.tabs.getActiveTab()
+      if (!tab) return
+      const selection = ctx.tabs.getSelection(tab.id, tab.root)
+      const ref = formatFileRef(tab.relativePath, selection)
+      const ok = await copyToClipboard(ref)
+      ctx.tabs.showNotice(ok ? `Copied ${ref}` : 'Could not copy to clipboard')
+    },
+  })
+
+  ctx.commands.register({
+    id: 'context.copySelection',
+    title: 'Copy Selection with Path',
+    shortcut: 'Mod+Shift+Alt+C',
+    run: async () => {
+      const tab = ctx.tabs.getActiveTab()
+      if (!tab) return
+      const selection = ctx.tabs.getSelection(tab.id, tab.root)
+      if (selection && selection.hasSelection) {
+        const ref = formatFileRef(tab.relativePath, selection)
+        const snippet = formatSelectionSnippet(
+          tab.relativePath,
+          tab.extension,
+          tab.name,
+          selection,
+        )
+        const ok = await copyToClipboard(snippet)
+        ctx.tabs.showNotice(ok ? `Copied snippet (${ref})` : 'Could not copy to clipboard')
+        return
+      }
+      const ref = formatFileRef(tab.relativePath, selection)
+      const ok = await copyToClipboard(ref)
+      ctx.tabs.showNotice(ok ? `Copied ${ref}` : 'Could not copy to clipboard')
     },
   })
 

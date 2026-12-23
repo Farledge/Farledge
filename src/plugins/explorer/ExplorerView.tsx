@@ -26,7 +26,9 @@ import { useCordis, useGit, useSettings, useTabs, useWorkspace } from '../../cor
 import { confirmAction } from '../../core/dialog'
 import { explorerRowHeightFromUi } from '../../core/services/settings'
 import { dirname } from '../../lib/format'
+import { formatFileRef } from '../../lib/contextFormat'
 import { isPathWithin } from '../../lib/path'
+import { CopyRefButton } from '../../components/CopyRefButton'
 import { fileIconSpec } from '../../components/FileIcon'
 import { GitBadge } from '../../components/GitBadge'
 import {
@@ -585,6 +587,15 @@ export function ExplorerView() {
         )}
 
         <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
+          <CopyRefButton
+            text={formatFileRef(entry.relativePath)}
+            title={`Copy reference (${formatFileRef(entry.relativePath)})`}
+            className="icon-button h-5 w-5"
+            iconSize={11}
+            onCopied={(ok, text) =>
+              ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
+            }
+          />
           <button
             type="button"
             title={`Rename ${entry.name}`}

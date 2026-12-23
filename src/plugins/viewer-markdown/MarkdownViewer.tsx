@@ -1,11 +1,13 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type MouseEvent } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Eye, FileWarning, LoaderCircle, Pencil, Save } from 'lucide-react'
+import { Eye, FileWarning, LoaderCircle, MessageSquarePlus, Pencil, Save } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import { openExternalUrl, readTextFile } from '../../core/ipc/fs'
 import { FileNotice } from '../shared/FileNotice'
 import { shortcutLabel } from '../../lib/format'
+import { formatFileRef } from '../../lib/contextFormat'
+import { CopyRefButton } from '../../components/CopyRefButton'
 
 // CodeMirror is only fetched when the user enters Edit mode.
 const CodeEditor = lazy(() =>
@@ -16,20 +18,29 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<'binary' | 'tooLarge' | null>(null)
+  /** Which file the preview has already opened; refreshes of it stay silent. */
+  const loadedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
-    setNotice(null)
+    const key = `${tab.root}\0${tab.path}`
+    const firstLoad = loadedKeyRef.current !== key
+    if (firstLoad) {
+      setLoading(true)
+      setError(null)
+      setNotice(null)
+    }
     readTextFile(tab.root, tab.path)
       .then((result) => {
         if (cancelled) return
+        loadedKeyRef.current = key
+        setError(null)
         if (result.binary) {
           setNotice('binary')
         } else if (result.tooLarge) {
           setNotice('tooLarge')
         } else {
+          setNotice(null)
           ctx.tabs.setLoadedContent(tab.id, result, tab.root)
         }
         setLoading(false)
@@ -116,6 +127,26 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
     <div className="relative flex h-full w-full flex-col bg-app">
       <div className="pointer-events-none absolute top-0 right-0 left-0 z-10 flex justify-end p-3">
         <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-border bg-panel/85 p-1 shadow-lg shadow-black/20 backdrop-blur-md">
+          <CopyRefButton
+            className="icon-button h-6 w-6"
+            iconSize={12.5}
+            title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
+            getText={() =>
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+            }
+            onCopied={(ok, text) =>
+              ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
+            }
+          />
+          <button
+            type="button"
+            title={`Add review note (${shortcutLabel('Mod+Shift+M')})`}
+            aria-label="Add review note"
+            onClick={() => void ctx.commands.execute('review.addAnnotation')}
+            className="icon-button h-6 w-6"
+          >
+            <MessageSquarePlus size={12.5} />
+          </button>
           <button
             type="button"
             title={`Switch to ${isEditing ? 'Read' : 'Edit'} mode (${shortcutMode})`}
@@ -151,7 +182,7 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
             }
           >
             <CodeEditor
-              key={`${tab.id}:edit:${tab.externalRevision ?? 0}`}
+              key={`${tab.id}:edit`}
               ctx={ctx}
               tab={tab}
               initialContent={tab.content ?? ''}

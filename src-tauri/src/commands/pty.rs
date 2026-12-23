@@ -366,6 +366,7 @@ pub fn pty_spawn_impl(
     cols: u16,
     rows: u16,
     on_event: Channel<PtyEvent>,
+    control_socket: Option<&str>,
 ) -> Result<PtySpawnResult, String> {
     let cwd_path = canonical_root(cwd)?;
     let cwd_string = cwd_path.to_string_lossy().into_owned();
@@ -389,6 +390,11 @@ pub fn pty_spawn_impl(
     command.cwd(&cwd_path);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    if let Some(socket_path) = control_socket.filter(|value| !value.is_empty()) {
+        // Agents launched inside this terminal automatically target this
+        // Farledge instance's local control socket.
+        command.env("FARLEDGE_SOCKET", socket_path);
+    }
 
     let mut child = pair
         .slave
@@ -598,12 +604,22 @@ pub fn cleanup_window_ptys(state: &PtyState, window_label: &str) {
 pub fn pty_spawn(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, PtyState>,
+    control: tauri::State<'_, crate::ipc_control::ControlState>,
     cwd: String,
     cols: u16,
     rows: u16,
     on_event: Channel<PtyEvent>,
 ) -> Result<PtySpawnResult, String> {
-    pty_spawn_impl(&state, window.label(), &cwd, cols, rows, on_event)
+    let control_socket = control.socket_path_string();
+    pty_spawn_impl(
+        &state,
+        window.label(),
+        &cwd,
+        cols,
+        rows,
+        on_event,
+        control_socket.as_deref(),
+    )
 }
 
 // `pty_write` and `pty_resize` stay synchronous on purpose: the main thread
@@ -681,6 +697,35 @@ mod tests {
         assert!(meta.permissions().mode() & 0o111 != 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pty_spawn_injects_control_socket_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let state = PtyState::default();
+        let (channel, rx) = collect_channel();
+        let socket = "/tmp/farledge-test/control.sock";
+        let spawned =
+            pty_spawn_impl(&state, "win-test", &cwd, 80, 24, channel, Some(socket)).unwrap();
+        pty_write_impl(
+            &state,
+            "win-test",
+            &spawned.id,
+            "printf 'SOCKET=%s\\n' \"$FARLEDGE_SOCKET\"\n",
+        )
+        .unwrap();
+        let output = wait_for_output(
+            &rx,
+            |text| text.contains(&format!("SOCKET={socket}")),
+            Duration::from_secs(8),
+        );
+        assert!(
+            output.contains(&format!("SOCKET={socket}")),
+            "expected FARLEDGE_SOCKET in PTY output, got: {output:?}"
+        );
+        pty_kill_impl(&state, "win-test", &spawned.id).unwrap();
+    }
+
     #[test]
     fn pty_event_serializes_with_camel_case_fields() {
         let output = serde_json::to_value(PtyEvent::Output {
@@ -753,7 +798,7 @@ mod tests {
         let state = PtyState::default();
         let (channel, rx) = collect_channel();
 
-        let spawned = pty_spawn_impl(&state, "win-test", &cwd, 80, 24, channel).unwrap();
+        let spawned = pty_spawn_impl(&state, "win-test", &cwd, 80, 24, channel, None).unwrap();
         assert!(!spawned.id.is_empty());
         assert_eq!(spawned.cwd, cwd);
         assert!(!spawned.shell.is_empty());
@@ -839,7 +884,7 @@ mod tests {
         let mut receivers = Vec::new();
         for _ in 0..3 {
             let (channel, rx) = collect_channel();
-            let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+            let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel, None).unwrap();
             pty_write_impl(&state, "win-a", &spawned.id, command).unwrap();
             let output =
                 wait_for_output(&rx, |text| text.contains("HOLDER_42"), Duration::from_secs(8));
@@ -862,7 +907,7 @@ mod tests {
         let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
         let state = PtyState::default();
         let (channel, rx) = collect_channel();
-        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel, None).unwrap();
         let write = |data: &str| pty_write_impl(&state, "win-a", &spawned.id, data);
 
         // Ignore input for a while, then consume exactly what was sent.
@@ -917,7 +962,7 @@ mod tests {
         };
 
         let (channel, rx) = collect_channel();
-        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        let spawned = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel, None).unwrap();
         pty_write_impl(&state, "win-a", &spawned.id, &command).unwrap();
 
         // Nobody acknowledges: the reader stops at the limit.
@@ -944,7 +989,7 @@ mod tests {
 
         // Closing a session that is stuck waiting stays prompt.
         let (channel, rx) = collect_channel();
-        let stuck = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel).unwrap();
+        let stuck = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel, None).unwrap();
         pty_write_impl(&state, "win-a", &stuck.id, &command).unwrap();
         assert!(received(&rx, Duration::from_millis(1500)).len() >= MAX_UNACKED_OUTPUT);
         let started = Instant::now();
@@ -963,8 +1008,8 @@ mod tests {
         let (channel_a, _rx_a) = collect_channel();
         let (channel_b, _rx_b) = collect_channel();
 
-        let a = pty_spawn_impl(&state, "win-test", &cwd_a, 80, 24, channel_a).unwrap();
-        let b = pty_spawn_impl(&state, "win-test", &cwd_b, 80, 24, channel_b).unwrap();
+        let a = pty_spawn_impl(&state, "win-test", &cwd_a, 80, 24, channel_a, None).unwrap();
+        let b = pty_spawn_impl(&state, "win-test", &cwd_b, 80, 24, channel_b, None).unwrap();
 
         pty_kill_for_cwd_impl(&state, "win-test", &cwd_a).unwrap();
         {
@@ -977,7 +1022,7 @@ mod tests {
 
         // Invalid cwd is rejected.
         let (channel_c, _rx_c) = collect_channel();
-        assert!(pty_spawn_impl(&state, "win-test", "/definitely/not/a/real/dir/farledge", 80, 24, channel_c).is_err());
+        assert!(pty_spawn_impl(&state, "win-test", "/definitely/not/a/real/dir/farledge", 80, 24, channel_c, None).is_err());
     }
 
     #[cfg(unix)]
@@ -992,10 +1037,10 @@ mod tests {
         let (channel_b2, _rx_b2) = collect_channel();
 
         // Both windows run shells in the exact same project cwd.
-        let a = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a).unwrap();
-        let b = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b).unwrap();
-        let a2 = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a2).unwrap();
-        let b2 = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b2).unwrap();
+        let a = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a, None).unwrap();
+        let b = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b, None).unwrap();
+        let a2 = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a2, None).unwrap();
+        let b2 = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b2, None).unwrap();
 
         // A window cannot kill another window's session.
         assert!(pty_kill_impl(&state, "win-a", &b.id).is_err());
@@ -1024,8 +1069,8 @@ mod tests {
         // Cross-window ownership is also checked for cwd cleanup.
         let (channel_a3, _rx_a3) = collect_channel();
         let (channel_b3, _rx_b3) = collect_channel();
-        let a3 = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a3).unwrap();
-        let b3 = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b3).unwrap();
+        let a3 = pty_spawn_impl(&state, "win-a", &cwd, 80, 24, channel_a3, None).unwrap();
+        let b3 = pty_spawn_impl(&state, "win-b", &cwd, 80, 24, channel_b3, None).unwrap();
         pty_kill_for_cwd_impl(&state, "win-a", &cwd).unwrap();
         {
             let sessions = state.sessions.lock().unwrap();

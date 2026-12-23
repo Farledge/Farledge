@@ -1,9 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
-import { FileCode, FileWarning, LoaderCircle, Pencil, Save } from 'lucide-react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { ClipboardCopy, FileCode, FileWarning, LoaderCircle, MessageSquarePlus, Pencil, Save } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import { readTextFile } from '../../core/ipc/fs'
 import { useSettings } from '../../core/hooks/useCordis'
 import { formatBytes, languageLabel, shortcutLabel } from '../../lib/format'
+import { formatFileRef } from '../../lib/contextFormat'
+import { CopyRefButton } from '../../components/CopyRefButton'
 import { FileNotice } from '../shared/FileNotice'
 
 // CodeMirror 6 lives in its own lazy chunk, shared with the Markdown editor.
@@ -16,20 +18,29 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<'binary' | 'tooLarge' | null>(null)
+  /** Which file the editor has already opened; refreshes of it stay silent. */
+  const loadedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
-    setNotice(null)
+    const key = `${tab.root}\0${tab.path}`
+    const firstLoad = loadedKeyRef.current !== key
+    if (firstLoad) {
+      setLoading(true)
+      setError(null)
+      setNotice(null)
+    }
     readTextFile(tab.root, tab.path)
       .then((result) => {
         if (cancelled) return
+        loadedKeyRef.current = key
+        setError(null)
         if (result.binary) {
           setNotice('binary')
         } else if (result.tooLarge) {
           setNotice('tooLarge')
         } else {
+          setNotice(null)
           ctx.tabs.setLoadedContent(tab.id, result, tab.root)
         }
         setLoading(false)
@@ -100,7 +111,33 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
           <span className="shrink-0 tabular-nums">{formatBytes(tab.size)}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <CopyRefButton
+            title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
+            getText={() =>
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+            }
+            onCopied={(ok, text) =>
+              ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
+            }
+          />
+          <button
+            type="button"
+            title={`Add review note (${shortcutLabel('Mod+Shift+M')})`}
+            aria-label="Add review note"
+            onClick={() => void ctx.commands.execute('review.addAnnotation')}
+            className="icon-button h-7 w-7"
+          >
+            <MessageSquarePlus size={13} />
+          </button>
+          <button
+            type="button"
+            title={`Copy selection with path (${shortcutLabel('Mod+Shift+Alt+C')})`}
+            onClick={() => void ctx.commands.execute('context.copySelection')}
+            className="icon-button h-7 w-7"
+          >
+            <ClipboardCopy size={12.5} />
+          </button>
           <span
             className={
               isEditing
@@ -136,7 +173,7 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
           }
         >
           <CodeEditor
-            key={`${tab.id}:${tab.mode}:${tab.externalRevision ?? 0}`}
+            key={`${tab.id}:${tab.mode}`}
             ctx={ctx}
             tab={tab}
             initialContent={tab.content ?? ''}

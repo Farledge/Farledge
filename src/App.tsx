@@ -8,6 +8,7 @@ import { ViewerHost } from './components/ViewerHost'
 import { BottomPanels } from './components/BottomPanels'
 import { StatusBar } from './components/StatusBar'
 import { SettingsModal } from './components/SettingsModal'
+import { AnnotationComposerModal } from './components/AnnotationComposerModal'
 import { basename, shortcutLabel } from './lib/format'
 import { setWindowTitle } from './core/ipc/window'
 
@@ -70,6 +71,7 @@ export function App() {
       <>
         <EmptyState />
         <SettingsModal />
+        <AnnotationComposerModal />
       </>
     )
   }
@@ -205,6 +207,7 @@ export function App() {
       <StatusBar />
     </div>
     <SettingsModal />
+    <AnnotationComposerModal />
     </>
   )
 }

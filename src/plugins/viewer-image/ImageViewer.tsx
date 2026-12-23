@@ -19,17 +19,25 @@ export function ImageViewer({ tab }: ViewerProps) {
   const [zoom, setZoom] = useState<ZoomMode>('fit')
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  /** Which file is already shown; refreshes of it keep zoom/natural size. */
+  const loadedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
-    setDataUrl(null)
-    setNatural(null)
-    setZoom('fit')
+    const key = `${tab.root}\0${tab.path}`
+    const firstLoad = loadedKeyRef.current !== key
+    if (firstLoad) {
+      setLoading(true)
+      setError(null)
+      setDataUrl(null)
+      setNatural(null)
+      setZoom('fit')
+    }
     readBinaryBase64(tab.root, tab.path)
       .then((result) => {
         if (cancelled) return
+        loadedKeyRef.current = key
+        setError(null)
         setDataUrl(`data:${result.mime};base64,${result.dataBase64}`)
         setFileSize(result.size)
         setLoading(false)

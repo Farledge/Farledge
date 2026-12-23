@@ -10,6 +10,7 @@ import {
   GitCompare,
   ListCollapse,
   LoaderCircle,
+  MessageSquarePlus,
   RefreshCw,
   Rows3,
   TriangleAlert,
@@ -18,10 +19,13 @@ import type { ViewerProps } from '../../core/services/fileHandlers'
 import { gitDiffFile, type GitDiffSection, type GitFileDiff } from '../../core/ipc/git'
 import { useGit } from '../../core/hooks/useCordis'
 import { diffSectionLabel, type DiffTabMeta } from './index'
-import { basename } from '../../lib/format'
+import { basename, shortcutLabel } from '../../lib/format'
+import { formatFileRef } from '../../lib/contextFormat'
+import { CopyRefButton } from '../../components/CopyRefButton'
 import { joinPath } from '../../lib/path'
 import { farledgeEditorExtensions } from '../shared/editorTheme'
 import { loadLanguageExtension } from '../shared/languages'
+import { selectionFromView } from '../shared/selection'
 import { FileNotice } from '../shared/FileNotice'
 
 type DiffMode = 'split' | 'unified'
@@ -64,6 +68,23 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
   )
   const [rendering, setRendering] = useState(false)
   const hostRef = useRef<HTMLDivElement | null>(null)
+  /** The diff editor (a, b, or unified) that most recently had focus. */
+  const activeEditorRef = useRef<EditorView | null>(null)
+
+  useEffect(() => {
+    ctx.tabs.setSelectionProvider(
+      tab.id,
+      () => {
+        const view = activeEditorRef.current
+        return view ? selectionFromView(view) : null
+      },
+      tab.root,
+    )
+    return () => {
+      activeEditorRef.current = null
+      ctx.tabs.setSelectionProvider(tab.id, null, tab.root)
+    }
+  }, [ctx, tab.id, tab.root])
 
   // Fetch the diff whenever the tab / section / watcher-driven status changes.
   useEffect(() => {
@@ -121,6 +142,11 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
         EditorState.readOnly.of(true),
         EditorView.editable.of(false),
       ]
+      const trackFocus = EditorView.updateListener.of((update) => {
+        if (update.focusChanged && update.view.hasFocus) {
+          activeEditorRef.current = update.view
+        }
+      })
       const collapseConfig = collapse ? { margin: 3, minSize: 4 } : undefined
       try {
         if (mode === 'split') {
@@ -129,6 +155,7 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
             ...farledgeEditorExtensions,
             language,
             ...readOnly,
+            trackFocus,
           ]
           merge = new MergeView({
             a: { doc: diff.original, extensions: base },
@@ -139,6 +166,7 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
             highlightChanges: true,
             collapseUnchanged: collapseConfig,
           })
+          activeEditorRef.current = merge.b
         } else {
           view = new EditorView({
             state: EditorState.create({
@@ -148,6 +176,7 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
                 ...farledgeEditorExtensions,
                 language,
                 ...readOnly,
+                trackFocus,
                 unifiedMergeView({
                   original: diff.original,
                   mergeControls: false,
@@ -159,6 +188,7 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
             }),
             parent: host,
           })
+          activeEditorRef.current = view
         }
       } catch (renderError) {
         console.error('[farledge] failed to render diff', renderError)
@@ -172,6 +202,13 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
 
     return () => {
       cancelled = true
+      if (
+        activeEditorRef.current === merge?.a ||
+        activeEditorRef.current === merge?.b ||
+        activeEditorRef.current === view
+      ) {
+        activeEditorRef.current = null
+      }
       merge?.destroy()
       view?.destroy()
       host.innerHTML = ''
@@ -213,6 +250,24 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <CopyRefButton
+            title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
+            getText={() =>
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+            }
+            onCopied={(ok, text) =>
+              ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
+            }
+          />
+          <button
+            type="button"
+            title={`Add review note (${shortcutLabel('Mod+Shift+M')})`}
+            aria-label="Add review note"
+            onClick={() => void ctx.commands.execute('review.addAnnotation')}
+            className="icon-button h-7 w-7"
+          >
+            <MessageSquarePlus size={13} />
+          </button>
           <div className="flex items-center rounded-md border border-border bg-app/60 p-0.5">
             <button
               type="button"

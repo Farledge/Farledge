@@ -10,7 +10,9 @@ import { GitService } from './core/services/git'
 import { TerminalService } from './core/services/terminal'
 import { TabService } from './core/services/tabs'
 import { SettingsService } from './core/services/settings'
+import { AnnotationService } from './core/services/annotations'
 import { registerCoreCommands } from './core/registerCommands'
+import { installControlBridge } from './core/controlBridge'
 import { CordisProvider } from './core/hooks/useCordis'
 import { explorerPlugin } from './plugins/explorer'
 import { gitPlugin } from './plugins/git'
@@ -20,6 +22,7 @@ import { markdownPlugin } from './plugins/viewer-markdown'
 import { imagePlugin } from './plugins/viewer-image'
 import { codePlugin } from './plugins/viewer-code'
 import { fallbackPlugin } from './plugins/viewer-fallback'
+import { reviewPlugin } from './plugins/review'
 import { App } from './App'
 
 async function bootstrap(): Promise<void> {
@@ -34,6 +37,7 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(TerminalService)
   await ctx.plugin(TabService)
   await ctx.plugin(SettingsService)
+  await ctx.plugin(AnnotationService)
   registerCoreCommands(ctx)
 
   // Static plugins: each contributes a sidebar view and/or lazy viewer handlers.
@@ -45,6 +49,10 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(imagePlugin)
   await ctx.plugin(codePlugin)
   await ctx.plugin(fallbackPlugin)
+  await ctx.plugin(reviewPlugin)
+
+  // Local CLI control plane: listens for commands forwarded by Rust.
+  const stopControlBridge = await installControlBridge(ctx)
 
   // Multi-window: a new window may be seeded with ?project=<encoded path>.
   const initialProject = new URLSearchParams(window.location.search).get('project')
@@ -69,6 +77,7 @@ async function bootstrap(): Promise<void> {
 
   // Best-effort cleanup of all project scopes; Rust WindowEvent::Destroyed is the safety net.
   window.addEventListener('beforeunload', () => {
+    stopControlBridge()
     void ctx.workspace.closeAllProjects()
   })
 }

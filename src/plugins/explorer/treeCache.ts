@@ -2,6 +2,7 @@ import type { Context } from 'cordis'
 import type { DirEntry, FsChangedPayload } from '../../core/ipc/fs'
 import { SnapshotNotifier } from '../../core/store'
 import { dirname } from '../../lib/format'
+import { joinPath } from '../../lib/path'
 
 export interface DirState {
   entries: DirEntry[]
@@ -59,6 +60,34 @@ export function takeReloadable(root: string): string[] {
   )
   for (const dir of ready) cache.staleDirs.delete(dir)
   return ready
+}
+
+/**
+ * Expand every ancestor directory of `relativePath` in a project's tree cache,
+ * mark those directories stale so the Explorer reloads them, and select the
+ * item's parent directory. Safe to call while the Explorer is unmounted: the
+ * stale markers are flushed when it mounts.
+ */
+export function revealExplorerPath(
+  root: string,
+  relativePath: string,
+): { selectedDir: string } {
+  const cache = ensureTreeCache(root)
+  const cleanRelative = relativePath.replace(/\\/g, '/').replace(/^\/+/, '')
+  const parts = cleanRelative.split('/').filter(Boolean)
+  let current = root
+  cache.expanded.add(current)
+  cache.staleDirs.add(current)
+  for (const part of parts.slice(0, Math.max(0, parts.length - 1))) {
+    current = joinPath(current, part)
+    cache.expanded.add(current)
+    cache.staleDirs.add(current)
+  }
+  const absolutePath = joinPath(root, cleanRelative)
+  const selectedDir = parts.length === 0 ? root : dirname(absolutePath)
+  cache.selectedDir = selectedDir
+  treeNotifier.emit()
+  return { selectedDir }
 }
 
 function markChanged({ root, paths }: FsChangedPayload): void {

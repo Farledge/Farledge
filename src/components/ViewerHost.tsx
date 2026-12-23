@@ -141,6 +141,13 @@ export function ViewerHost() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={() => void ctx.commands.execute('tabs.compareExternal')}
+              className="rounded-md bg-warning/20 px-2 py-0.5 text-[11px] font-medium text-warning transition-colors hover:bg-warning/30"
+            >
+              Compare
+            </button>
+            <button
+              type="button"
               onClick={() => ctx.tabs.reloadTab(activeTab.id, activeTab.root)}
               className="rounded-md bg-warning/20 px-2 py-0.5 text-[11px] font-medium text-warning transition-colors hover:bg-warning/30"
             >
