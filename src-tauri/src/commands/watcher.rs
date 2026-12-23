@@ -5,9 +5,9 @@
 //! `farledge://fs-changed` with `{ root, paths }`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,44 @@ const MAX_WAIT: Duration = Duration::from_millis(1000);
 /// of per-user watches. There we attach directories one by one and leave out the
 /// ignored ones. Other platforms cover the whole tree with a single watch.
 const WATCH_EACH_DIR: bool = cfg!(target_os = "linux");
+/// Keep in sync with `DEFAULT_WATCHER_IGNORE_PATTERNS` in
+/// `src/core/services/settings.ts`.
+pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
+    ".git/objects",
+    ".git/logs",
+    ".DS_Store",
+    "Thumbs.db",
+    ".cache",
+    "node_modules",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".pnpm-store",
+    ".vite",
+    ".output",
+    "coverage",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "*.pyc",
+    "*.egg-info",
+    ".gradle",
+    "build",
+    "out",
+    "*.class",
+    "DerivedData",
+    "Pods",
+    ".build",
+    "cmake-build-*",
+    "*.o",
+];
+const MAX_IGNORE_PATTERNS: usize = 500;
+const MAX_IGNORE_PATTERN_LEN: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsChangedPayload {
@@ -45,13 +83,23 @@ enum Message {
 struct WatchHandle {
     owners: HashSet<String>,
     stop: Arc<AtomicBool>,
+    rescan: Arc<AtomicBool>,
     wake: mpsc::Sender<Message>,
     thread: Option<JoinHandle<()>>,
 }
 
-#[derive(Default)]
 pub struct WatcherState {
     watchers: Mutex<HashMap<PathBuf, WatchHandle>>,
+    ignore_matcher: Arc<RwLock<IgnoreMatcher>>,
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self {
+            watchers: Mutex::new(HashMap::new()),
+            ignore_matcher: Arc::new(RwLock::new(IgnoreMatcher::default())),
+        }
+    }
 }
 
 impl WatcherState {
@@ -84,36 +132,191 @@ fn is_change(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_))
 }
 
-/// Noise directories we never need to report to the UI.
-fn is_ignored_relative(relative: &Path) -> bool {
-    let parts: Vec<String> = relative
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-        .collect();
-    for (index, part) in parts.iter().enumerate() {
-        if matches!(
-            part.as_str(),
-            "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".pnpm-store"
-        ) {
-            return true;
+/// Normalize one ignore pattern: trim, forward slashes, strip leading `./` and
+/// surrounding `/`, collapse repeated `/`, and lowercase.
+fn normalize_pattern(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut value = String::with_capacity(replaced.len());
+    for ch in replaced.chars() {
+        if ch == '/' && value.ends_with('/') {
+            continue;
         }
-        if part == ".git"
-            && matches!(
-                parts.get(index + 1).map(String::as_str),
-                Some("objects") | Some("logs")
-            )
-        {
+        value.push(ch);
+    }
+    loop {
+        if let Some(rest) = value.strip_prefix("./") {
+            value = rest.to_string();
+        } else if let Some(rest) = value.strip_prefix('/') {
+            value = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    let lowered: String = value
+        .trim_end_matches('/')
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    lowered
+        .chars()
+        .take(MAX_IGNORE_PATTERN_LEN)
+        .collect::<String>()
+        .trim_matches('/')
+        .to_string()
+}
+
+fn has_wildcard(pattern: &str) -> bool {
+    pattern.bytes().any(|byte| byte == b'*' || byte == b'?')
+}
+
+/// Match a single path component against a normalized pattern segment.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(star_pi) = star {
+            pi = star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    if has_wildcard(pattern) {
+        glob_match(pattern, text)
+    } else {
+        pattern == text
+    }
+}
+
+/// Compiled, case-insensitive ignore rules for relative project paths.
+///
+/// Single-segment patterns match any path component. Multi-segment patterns
+/// match any consecutive run of components, so `.git/objects` also covers
+/// `subproject/.git/objects/...`.
+#[derive(Debug, Clone)]
+pub struct IgnoreMatcher {
+    single: Vec<String>,
+    multi: Vec<Vec<String>>,
+}
+
+impl Default for IgnoreMatcher {
+    fn default() -> Self {
+        Self::from_strs(DEFAULT_IGNORE_PATTERNS.iter().copied())
+    }
+}
+
+impl IgnoreMatcher {
+    pub fn new(patterns: &[String]) -> Self {
+        Self::from_strs(patterns.iter().map(String::as_str))
+    }
+
+    fn from_strs<'a>(patterns: impl Iterator<Item = &'a str>) -> Self {
+        let mut matcher = Self {
+            single: Vec::new(),
+            multi: Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        for raw in patterns.take(MAX_IGNORE_PATTERNS) {
+            let normalized = normalize_pattern(raw);
+            if normalized.is_empty() {
+                continue;
+            }
+            if !seen.insert(normalized.clone()) {
+                continue;
+            }
+            let segments: Vec<String> = normalized.split('/').map(str::to_string).collect();
+            if segments.len() == 1 {
+                matcher.single.push(segments[0].clone());
+            } else {
+                matcher.multi.push(segments);
+            }
+        }
+        matcher
+    }
+
+    pub fn is_ignored(&self, relative: &Path) -> bool {
+        if self.single.is_empty() && self.multi.is_empty() {
+            return false;
+        }
+        if self.multi.is_empty() {
+            return relative.components().any(|component| match component {
+                Component::Normal(part) => {
+                    let text = part.to_string_lossy().to_lowercase();
+                    self.single
+                        .iter()
+                        .any(|pattern| segment_matches(pattern, &text))
+                }
+                _ => false,
+            });
+        }
+        let parts: Vec<String> = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        for part in &parts {
+            if self
+                .single
+                .iter()
+                .any(|pattern| segment_matches(pattern, part))
+            {
+                return true;
+            }
+        }
+        for pattern in &self.multi {
+            let width = pattern.len();
+            if parts.len() < width {
+                continue;
+            }
+            for start in 0..=parts.len() - width {
+                if pattern
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, segment)| segment_matches(segment, &parts[start + offset]))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Noise paths we never need to report to the UI. Farledge's own atomic-save
+/// temp files are always ignored, regardless of user rules.
+fn is_ignored_relative(relative: &Path, matcher: &IgnoreMatcher) -> bool {
+    if let Some(name) = relative.file_name() {
+        let name = name.to_string_lossy().to_lowercase();
+        if is_temp_file_name(&name) {
             return true;
         }
     }
-    parts
-        .last()
-        .is_some_and(|name| name == ".ds_store" || is_temp_file_name(name))
+    matcher.is_ignored(relative)
 }
 
-fn is_relevant(root: &Path, path: &Path) -> bool {
+fn is_relevant(root: &Path, path: &Path, matcher: &IgnoreMatcher) -> bool {
     match path.strip_prefix(root) {
-        Ok(relative) => relative.as_os_str().is_empty() || !is_ignored_relative(relative),
+        Ok(relative) => relative.as_os_str().is_empty() || !is_ignored_relative(relative, matcher),
         Err(_) => false,
     }
 }
@@ -126,6 +329,7 @@ fn watch_tree(
     root: &Path,
     start: &Path,
     stop: &AtomicBool,
+    matcher: &IgnoreMatcher,
 ) -> notify::Result<Vec<PathBuf>> {
     let mut watched = Vec::new();
     let mut queue = VecDeque::from([start.to_path_buf()]);
@@ -144,7 +348,9 @@ fn watch_tree(
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_relevant(root, &path) {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && is_relevant(root, &path, matcher)
+                {
                     queue.push_back(path);
                 }
             }
@@ -155,7 +361,7 @@ fn watch_tree(
 }
 
 /// Directories that appeared with this event and are not watched yet.
-fn new_directories(root: &Path, event: &Event) -> Vec<PathBuf> {
+fn new_directories(root: &Path, event: &Event, matcher: &IgnoreMatcher) -> Vec<PathBuf> {
     if event.need_rescan() {
         // Events were dropped, possibly including new directories.
         return vec![root.to_path_buf()];
@@ -169,7 +375,7 @@ fn new_directories(root: &Path, event: &Event) -> Vec<PathBuf> {
     event
         .paths
         .iter()
-        .filter(|path| is_relevant(root, path))
+        .filter(|path| is_relevant(root, path, matcher))
         .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
         .cloned()
         .collect()
@@ -183,6 +389,28 @@ fn canonical_root(root: &str) -> Result<PathBuf, String> {
         return Err("Project root is not a directory".into());
     }
     Ok(canonical)
+}
+
+/// Replace the live ignore rules used by all current and future watchers.
+pub fn set_ignore_patterns_impl(state: &WatcherState, patterns: &[String]) {
+    let matcher = IgnoreMatcher::new(patterns);
+    {
+        let mut current = state
+            .ignore_matcher
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = matcher;
+    }
+    if WATCH_EACH_DIR {
+        let map = state
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in map.values() {
+            handle.rescan.store(true, Ordering::SeqCst);
+            let _ = handle.wake.send(Message::Wake);
+        }
+    }
 }
 
 /// Reference-counted watcher attachment. A watcher is spawned only for the
@@ -209,9 +437,15 @@ where
         return Ok(root_string);
     }
 
+    let initial_matcher = state
+        .ignore_matcher
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let (tx, rx) = mpsc::channel::<Message>();
     let wake = tx.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    let rescan = Arc::new(AtomicBool::new(false));
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
             if matches!(&result, Ok(event) if !is_change(&event.kind)) {
@@ -224,7 +458,7 @@ where
     .map_err(|err| format!("Cannot create file watcher: {err}"))?;
 
     if WATCH_EACH_DIR {
-        watch_tree(&mut watcher, &canonical, &canonical, &stop).map(|_| ())
+        watch_tree(&mut watcher, &canonical, &canonical, &stop, &initial_matcher).map(|_| ())
     } else {
         watcher.watch(&canonical, RecursiveMode::Recursive)
     }
@@ -233,6 +467,8 @@ where
     let thread_root = canonical.clone();
     let thread_root_string = root_string.clone();
     let thread_stop = stop.clone();
+    let thread_rescan = rescan.clone();
+    let thread_matcher = state.ignore_matcher.clone();
     let worker = thread::Builder::new()
         .name("farledge-watcher".into())
         .spawn(move || {
@@ -244,6 +480,23 @@ where
                 if thread_stop.load(Ordering::SeqCst) {
                     break;
                 }
+                if WATCH_EACH_DIR && thread_rescan.swap(false, Ordering::SeqCst) {
+                    let matcher = thread_matcher
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = watch_tree(
+                        &mut watcher,
+                        &thread_root,
+                        &thread_root,
+                        &thread_stop,
+                        &matcher,
+                    ) {
+                        eprintln!(
+                            "[farledge] cannot rescan watcher for {}: {err}",
+                            thread_root.display()
+                        );
+                    }
+                }
                 let wait = match flush_at {
                     Some(deadline) => deadline
                         .saturating_duration_since(Instant::now())
@@ -253,9 +506,18 @@ where
                 match rx.recv_timeout(wait) {
                     Ok(Message::Event(Ok(event))) => {
                         let mut relevant = false;
+                        let matcher = thread_matcher
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if WATCH_EACH_DIR {
-                            for dir in new_directories(&thread_root, &event) {
-                                match watch_tree(&mut watcher, &thread_root, &dir, &thread_stop) {
+                            for dir in new_directories(&thread_root, &event, &matcher) {
+                                match watch_tree(
+                                    &mut watcher,
+                                    &thread_root,
+                                    &dir,
+                                    &thread_stop,
+                                    &matcher,
+                                ) {
                                     // Their contents may predate the watch.
                                     Ok(dirs) => {
                                         pending.extend(dirs);
@@ -269,7 +531,7 @@ where
                             }
                         }
                         for path in event.paths {
-                            if is_relevant(&thread_root, &path) {
+                            if is_relevant(&thread_root, &path, &matcher) {
                                 pending.insert(path);
                                 relevant = true;
                             }
@@ -314,6 +576,7 @@ where
         WatchHandle {
             owners,
             stop,
+            rescan,
             wake,
             thread: Some(worker),
         },
@@ -423,22 +686,231 @@ pub async fn unwatch_project(window: tauri::WebviewWindow, root: String) -> Resu
     .await
 }
 
+#[tauri::command]
+pub async fn set_watcher_ignore_patterns(
+    window: tauri::WebviewWindow,
+    patterns: Vec<String>,
+) -> Result<(), String> {
+    blocking(move || {
+        set_ignore_patterns_impl(&window.state::<WatcherState>(), &patterns);
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ignores_noisy_directories_but_reports_source_changes() {
-        assert!(is_ignored_relative(Path::new("node_modules/pkg/index.js")));
-        assert!(is_ignored_relative(Path::new("src-tauri/target/debug/app")));
-        assert!(is_ignored_relative(Path::new("dist/assets/index.js")));
-        assert!(is_ignored_relative(Path::new(".git/objects/ab/cdef")));
-        assert!(is_ignored_relative(Path::new(".DS_Store")));
-        assert!(is_ignored_relative(Path::new("src/.farledge-12-1.tmp")));
+    fn default_matcher_ignores_noisy_directories_but_reports_source_changes() {
+        let matcher = IgnoreMatcher::default();
+        for path in [
+            "node_modules/pkg/index.js",
+            "src-tauri/target/debug/app",
+            "dist/assets/index.js",
+            ".next/static/chunk.js",
+            ".turbo/build.log",
+            ".pnpm-store/v3/files",
+            ".venv/lib/python3.11/site.py",
+            "__pycache__/module.cpython-311.pyc",
+            "foo.pyc",
+            ".git/objects/ab/cdef",
+            ".git/logs/HEAD",
+            ".DS_Store",
+            "cmake-build-debug/a.o",
+            "apps/a/.venv/lib/x.py",
+            "packages/b/.git/objects/ab/cd",
+            "pkg/__pycache__/x.py",
+            "build/classes/App.class",
+            "DerivedData/Build/x",
+            "Pods/Manifest.lock",
+            ".build/debug/x",
+        ] {
+            assert!(
+                is_ignored_relative(Path::new(path), &matcher),
+                "expected {path} to be ignored"
+            );
+        }
 
-        assert!(!is_ignored_relative(Path::new("src/App.tsx")));
-        assert!(!is_ignored_relative(Path::new(".git/HEAD")));
-        assert!(!is_ignored_relative(Path::new("README.md")));
+        for path in [
+            "src/App.tsx",
+            ".git/HEAD",
+            "README.md",
+            "bin/cli.sh",
+            "vendor/lib.go",
+            "logs/archive/a.txt",
+        ] {
+            assert!(
+                !is_ignored_relative(Path::new(path), &matcher),
+                "expected {path} not to be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn default_patterns_match_typescript_defaults() {
+        let expected: Vec<String> = DEFAULT_IGNORE_PATTERNS
+            .iter()
+            .map(|pattern| pattern.to_string())
+            .collect();
+        assert_eq!(
+            expected,
+            vec![
+                ".git/objects",
+                ".git/logs",
+                ".DS_Store",
+                "Thumbs.db",
+                ".cache",
+                "node_modules",
+                "dist",
+                ".next",
+                ".nuxt",
+                ".turbo",
+                ".pnpm-store",
+                ".vite",
+                ".output",
+                "coverage",
+                "target",
+                ".venv",
+                "venv",
+                "__pycache__",
+                ".pytest_cache",
+                ".mypy_cache",
+                ".ruff_cache",
+                "*.pyc",
+                "*.egg-info",
+                ".gradle",
+                "build",
+                "out",
+                "*.class",
+                "DerivedData",
+                "Pods",
+                ".build",
+                "cmake-build-*",
+                "*.o",
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_patterns_support_paths_globs_and_nesting() {
+        let patterns: Vec<String> = ["logs/archive", "*.log", "cache-?", ".git/objects", "dist"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let matcher = IgnoreMatcher::new(&patterns);
+
+        assert!(is_ignored_relative(Path::new("logs/archive/a.txt"), &matcher));
+        assert!(is_ignored_relative(
+            Path::new("apps/web/logs/archive/a.txt"),
+            &matcher
+        ));
+        assert!(!is_ignored_relative(Path::new("logs/archive-old/a.txt"), &matcher));
+        assert!(!is_ignored_relative(Path::new("logs/a.txt"), &matcher));
+        assert!(is_ignored_relative(Path::new("debug.log"), &matcher));
+        assert!(is_ignored_relative(Path::new("nested/app/debug.log"), &matcher));
+        assert!(!is_ignored_relative(Path::new("debug.log.txt"), &matcher));
+        assert!(is_ignored_relative(Path::new("cache-1/item"), &matcher));
+        assert!(!is_ignored_relative(Path::new("cache-12/item"), &matcher));
+        assert!(is_ignored_relative(
+            Path::new("packages/b/.git/objects/ab/cd"),
+            &matcher
+        ));
+        assert!(!is_ignored_relative(Path::new("packages/b/.git/HEAD"), &matcher));
+        assert!(is_ignored_relative(Path::new("dist/assets/index.js"), &matcher));
+    }
+
+    #[test]
+    fn pattern_normalization_handles_noise_duplicates_and_case() {
+        let patterns = vec![
+            "  ./Node_Modules/  ".to_string(),
+            "A\\B\\".to_string(),
+            "a/b".to_string(),
+            "foo//bar".to_string(),
+            "/target/".to_string(),
+            "   ".to_string(),
+            "/".to_string(),
+            "*.PYC".to_string(),
+        ];
+        let matcher = IgnoreMatcher::new(&patterns);
+
+        assert!(is_ignored_relative(Path::new("node_modules/x.js"), &matcher));
+        assert!(is_ignored_relative(Path::new("sub/NODE_MODULES/x.js"), &matcher));
+        assert!(is_ignored_relative(Path::new("a/b/c.txt"), &matcher));
+        assert!(is_ignored_relative(Path::new("sub/A/B/c.txt"), &matcher));
+        assert!(is_ignored_relative(Path::new("foo/bar/c.txt"), &matcher));
+        assert!(is_ignored_relative(Path::new("target/debug/app"), &matcher));
+        assert!(is_ignored_relative(Path::new("src/item.PyC"), &matcher));
+        assert!(!is_ignored_relative(Path::new("src/App.tsx"), &matcher));
+
+        assert_eq!(normalize_pattern("  ./Foo//Bar/ "), "foo/bar");
+        assert_eq!(normalize_pattern("  \\A\\B\\ "), "a/b");
+        assert_eq!(normalize_pattern("/"), "");
+        let long = "x".repeat(MAX_IGNORE_PATTERN_LEN + 50);
+        assert_eq!(
+            normalize_pattern(&long).chars().count(),
+            MAX_IGNORE_PATTERN_LEN
+        );
+    }
+
+    #[test]
+    fn temp_files_and_access_events_stay_ignored_with_empty_patterns() {
+        let empty = IgnoreMatcher::new(&[]);
+        assert!(is_ignored_relative(
+            Path::new("src/.farledge-12-1.tmp"),
+            &empty
+        ));
+        assert!(!is_ignored_relative(Path::new(".DS_Store"), &empty));
+        assert!(matches!(
+            EventKind::Access(notify::event::AccessKind::Any),
+            kind if !is_change(&kind)
+        ));
+        assert!(is_change(&EventKind::Modify(
+            notify::event::ModifyKind::Any
+        )));
+        assert!(is_change(&EventKind::Create(CreateKind::File)));
+    }
+
+    #[test]
+    fn live_pattern_updates_apply_to_running_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("logs/archive")).unwrap();
+        let state = WatcherState::default();
+        set_ignore_patterns_impl(&state, &["logs/archive".to_string()]);
+
+        let (tx, rx) = mpsc::channel();
+        watch_project_impl_with(
+            move |payload| {
+                let _ = tx.send(payload.paths);
+            },
+            &state,
+            &root.to_string_lossy(),
+            "win-a",
+        )
+        .unwrap();
+        while rx.recv_timeout(Duration::from_millis(400)).is_ok() {}
+
+        let file = root.join("logs/archive/a.txt");
+        std::fs::write(&file, "one").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+        // Disabling the rule must apply without recreating the watcher.
+        set_ignore_patterns_impl(&state, &[]);
+        thread::sleep(Duration::from_millis(150));
+        std::fs::write(&file, "two").unwrap();
+        let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            paths.contains(&file.to_string_lossy().into_owned()),
+            "{paths:?}"
+        );
+
+        // Re-enabling filters new events again.
+        set_ignore_patterns_impl(&state, &["logs/archive".to_string()]);
+        while rx.recv_timeout(Duration::from_millis(400)).is_ok() {}
+        std::fs::write(&file, "three").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
     }
 
     #[test]
@@ -507,7 +979,9 @@ mod tests {
         std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
         let mut watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
 
-        let watched = watch_tree(&mut watcher, &root, &root, &AtomicBool::new(false)).unwrap();
+        let matcher = IgnoreMatcher::default();
+        let watched =
+            watch_tree(&mut watcher, &root, &root, &AtomicBool::new(false), &matcher).unwrap();
         let watched: BTreeSet<_> = watched
             .iter()
             .map(|path| path.strip_prefix(&root).unwrap().to_str().unwrap())
@@ -626,9 +1100,26 @@ mod tests {
     #[test]
     fn relevance_requires_paths_inside_root() {
         let root = Path::new("/tmp/farledge-root");
-        assert!(is_relevant(root, Path::new("/tmp/farledge-root/src/main.ts")));
-        assert!(!is_relevant(root, Path::new("/tmp/farledge-root-other/src/main.ts")));
-        assert!(!is_relevant(root, Path::new("/tmp/elsewhere/file.txt")));
-        assert!(!is_relevant(root, Path::new("/tmp/farledge-root/node_modules/a.js")));
+        let matcher = IgnoreMatcher::default();
+        assert!(is_relevant(
+            root,
+            Path::new("/tmp/farledge-root/src/main.ts"),
+            &matcher
+        ));
+        assert!(!is_relevant(
+            root,
+            Path::new("/tmp/farledge-root-other/src/main.ts"),
+            &matcher
+        ));
+        assert!(!is_relevant(
+            root,
+            Path::new("/tmp/elsewhere/file.txt"),
+            &matcher
+        ));
+        assert!(!is_relevant(
+            root,
+            Path::new("/tmp/farledge-root/node_modules/a.js"),
+            &matcher
+        ));
     }
 }

@@ -32,11 +32,11 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(FileHandlerService)
   await ctx.plugin(UiSlotService)
   await ctx.plugin(CommandService)
+  await ctx.plugin(SettingsService)
   await ctx.plugin(WorkspaceService)
   await ctx.plugin(GitService)
   await ctx.plugin(TerminalService)
   await ctx.plugin(TabService)
-  await ctx.plugin(SettingsService)
   await ctx.plugin(AnnotationService)
   registerCoreCommands(ctx)
 

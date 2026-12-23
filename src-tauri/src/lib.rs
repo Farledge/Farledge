@@ -23,6 +23,7 @@ pub fn run() {
             commands::fs::delete_entry,
             commands::watcher::watch_project,
             commands::watcher::unwatch_project,
+            commands::watcher::set_watcher_ignore_patterns,
             commands::system::canonicalize_root,
             commands::system::open_external,
             commands::system::reveal_in_folder,

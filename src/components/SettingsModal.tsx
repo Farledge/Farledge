@@ -5,6 +5,10 @@ import { confirmAction } from '../core/dialog'
 import {
   DEFAULT_MONO_STACK,
   DEFAULT_SANS_STACK,
+  WATCHER_IGNORE_PRESETS,
+  normalizeIgnorePattern,
+  normalizeIgnorePatternList,
+  resolveActiveIgnorePatterns,
   resolveFontStack,
   resolveMarkdownFontStack,
   terminalLineHeightFromMono,
@@ -71,17 +75,22 @@ function formatNumber(value: number): string {
 function SettingsSection({
   title,
   description,
+  badge,
   children,
 }: {
   title: string
   description: string
+  badge?: ReactNode
   children: ReactNode
 }) {
   return (
     <section className="rounded-2xl border border-border bg-white/[0.018] p-4">
-      <div className="mb-3">
-        <h2 className="text-[12px] font-semibold tracking-[0.02em] text-text">{title}</h2>
-        <p className="mt-0.5 text-[11px] text-faint">{description}</p>
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-[12px] font-semibold tracking-[0.02em] text-text">{title}</h2>
+          <p className="mt-0.5 text-[11px] text-faint">{description}</p>
+        </div>
+        {badge && <div className="shrink-0">{badge}</div>}
       </div>
       <div className="flex flex-col gap-3">{children}</div>
     </section>
@@ -373,6 +382,194 @@ function ScrollbackInput({
   )
 }
 
+function samePatternList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  return a.every(
+    (pattern, index) =>
+      normalizeIgnorePattern(pattern).toLowerCase() ===
+      normalizeIgnorePattern(b[index] ?? '').toLowerCase(),
+  )
+}
+
+function sameExactPatternList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((pattern, index) => pattern === b[index])
+}
+
+function PatternChips({
+  patterns,
+  dimmed = false,
+  addLabel,
+  onChange,
+}: {
+  patterns: string[]
+  dimmed?: boolean
+  addLabel: string
+  onChange: (next: string[]) => void
+}) {
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
+  const editingIndexRef = useRef<number | null>(null)
+  const [editDraft, setEditDraft] = useState('')
+  const [addDraft, setAddDraft] = useState('')
+  const skipAddBlurRef = useRef(false)
+
+  useEffect(() => {
+    if (editingIndex !== null && editingIndex >= patterns.length) {
+      editingIndexRef.current = null
+      setEditingIndex(null)
+    }
+  }, [editingIndex, patterns.length])
+
+  const startEdit = (index: number) => {
+    editingIndexRef.current = index
+    setEditingIndex(index)
+    setEditDraft(patterns[index] ?? '')
+  }
+
+  const cancelEdit = () => {
+    editingIndexRef.current = null
+    setEditingIndex(null)
+  }
+
+  const commitEdit = () => {
+    const index = editingIndexRef.current
+    if (index === null) return
+    editingIndexRef.current = null
+    setEditingIndex(null)
+    const normalized = normalizeIgnorePattern(editDraft)
+    if (!normalized) return
+    const next = patterns.map((pattern, i) => (i === index ? normalized : pattern))
+    const deduped = normalizeIgnorePatternList(next, patterns)
+    if (!sameExactPatternList(deduped, patterns)) onChange(deduped)
+  }
+
+  const removePattern = (index: number) => {
+    const current = editingIndexRef.current
+    if (current === index) cancelEdit()
+    else if (current !== null && current > index) {
+      editingIndexRef.current = current - 1
+      setEditingIndex(current - 1)
+    }
+    onChange(patterns.filter((_, i) => i !== index))
+  }
+
+  const addPatterns = (raw: string[]) => {
+    const next = normalizeIgnorePatternList([...patterns, ...raw], patterns)
+    if (!sameExactPatternList(next, patterns)) onChange(next)
+  }
+
+  const commitAdd = () => {
+    if (!addDraft.trim()) {
+      setAddDraft('')
+      return
+    }
+    addPatterns(addDraft.split(','))
+    setAddDraft('')
+  }
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className={`flex flex-wrap items-center gap-1.5 ${dimmed ? 'opacity-50' : ''}`}>
+        {patterns.map((pattern, index) =>
+          editingIndex === index ? (
+            <input
+              key={`edit-${index}`}
+              type="text"
+              aria-label={`Edit ${pattern}`}
+              data-watcher-pattern-editor="true"
+              value={editDraft}
+              autoFocus
+              spellCheck={false}
+              onChange={(event) => setEditDraft(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              onBlur={commitEdit}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  commitEdit()
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  cancelEdit()
+                }
+              }}
+              className="h-6 w-[140px] rounded-md border border-accent/50 bg-app/70 px-2 font-mono text-[10.5px] text-text outline-none"
+            />
+          ) : (
+            <span
+              key={`${pattern}-${index}`}
+              className="inline-flex h-6 max-w-full items-center gap-0.5 rounded-md border border-border bg-app/60 pr-0.5 pl-2 font-mono text-[10.5px] text-text/85"
+            >
+              <button
+                type="button"
+                title="Click to edit"
+                onClick={() => startEdit(index)}
+                className="cursor-text truncate font-mono text-[10.5px] text-text/85"
+              >
+                {pattern}
+              </button>
+              <button
+                type="button"
+                aria-label={`Remove ${pattern}`}
+                title="Remove pattern"
+                onClick={() => removePattern(index)}
+                className="rounded p-0.5 text-faint transition-colors hover:bg-white/[0.08] hover:text-text"
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ),
+        )}
+        {patterns.length === 0 && editingIndex === null && (
+          <span className="text-[10.5px] text-faint">No patterns</span>
+        )}
+      </div>
+      <div>
+        <input
+          type="text"
+          aria-label={addLabel}
+          value={addDraft}
+          placeholder="+ Add pattern"
+          spellCheck={false}
+          data-watcher-pattern-editor="true"
+          onChange={(event) => {
+            const raw = event.target.value
+            if (raw.includes(',')) {
+              const parts = raw.split(',')
+              const rest = parts.pop() ?? ''
+              addPatterns(parts)
+              setAddDraft(rest)
+            } else {
+              setAddDraft(raw)
+            }
+          }}
+          onBlur={() => {
+            if (skipAddBlurRef.current) {
+              skipAddBlurRef.current = false
+              return
+            }
+            commitAdd()
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              event.stopPropagation()
+              commitAdd()
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              skipAddBlurRef.current = true
+              setAddDraft('')
+              event.currentTarget.blur()
+            }
+          }}
+          className="h-6 w-[150px] rounded-md border border-dashed border-border bg-transparent px-2 font-mono text-[10.5px] text-text outline-none placeholder:text-faint focus:border-accent/50"
+        />
+      </div>
+    </div>
+  )
+}
+
 export function SettingsModal() {
   const ctx = useCordis()
   const { isOpen, settings } = useSettings()
@@ -382,6 +579,10 @@ export function SettingsModal() {
     if (!isOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('[data-watcher-pattern-editor]')) {
+        return
+      }
       event.preventDefault()
       event.stopPropagation()
       ctx.settings.close()
@@ -397,6 +598,7 @@ export function SettingsModal() {
   const monoFontStack = resolveFontStack(settings.mono.fontFamily, DEFAULT_MONO_STACK)
   const markdownFontStack = resolveMarkdownFontStack(settings.markdown.fontFamily)
   const terminalLineHeight = terminalLineHeightFromMono(settings.mono.lineHeight)
+  const activeIgnorePatterns = resolveActiveIgnorePatterns(settings.watcher)
 
   const handleReset = async () => {
     const ok = await confirmAction('Reset all settings to their defaults?', {
@@ -695,6 +897,106 @@ export function SettingsModal() {
                   onChange={(showHiddenFiles) => update({ explorer: { showHiddenFiles } })}
                 />
               </FieldRow>
+            </SettingsSection>
+
+            <SettingsSection
+              title="File Watcher"
+              description="Ignore high-churn folders and files by type or custom rule. Applies live to open projects without hiding items from the Explorer."
+              badge={
+                <span className="rounded-full border border-border bg-app/40 px-2 py-0.5 text-[10.5px] tabular-nums text-faint">
+                  {activeIgnorePatterns.length}{' '}
+                  {activeIgnorePatterns.length === 1 ? 'active rule' : 'active rules'}
+                </span>
+              }
+            >
+              {WATCHER_IGNORE_PRESETS.map((preset) => {
+                const state = settings.watcher.presets[preset.id]
+                const customized =
+                  state.enabled !== preset.defaultEnabled ||
+                  !samePatternList(state.patterns, preset.defaultPatterns)
+                return (
+                  <div
+                    key={preset.id}
+                    className="rounded-xl border border-border/80 bg-app/35 p-3.5"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-[12px] font-semibold text-text">{preset.label}</h3>
+                          <span className="rounded-full border border-border bg-white/[0.03] px-1.5 py-0.5 text-[10px] tabular-nums text-faint">
+                            {state.patterns.length}{' '}
+                            {state.patterns.length === 1 ? 'pattern' : 'patterns'}
+                          </span>
+                          {customized && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                update({
+                                  watcher: {
+                                    presets: {
+                                      [preset.id]: {
+                                        enabled: preset.defaultEnabled,
+                                        patterns: [...preset.defaultPatterns],
+                                      },
+                                    },
+                                  },
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-border bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-muted transition-colors hover:bg-white/[0.06] hover:text-text"
+                            >
+                              <RotateCcw size={9} />
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] leading-relaxed text-faint">
+                          {preset.description}
+                        </p>
+                      </div>
+                      <ToggleSwitch
+                        label={`${preset.label} ignore rules`}
+                        checked={state.enabled}
+                        onChange={(enabled) =>
+                          update({ watcher: { presets: { [preset.id]: { enabled } } } })
+                        }
+                      />
+                    </div>
+                    <div className="mt-2.5">
+                      <PatternChips
+                        patterns={state.patterns}
+                        dimmed={!state.enabled}
+                        addLabel={`Add ${preset.label} pattern`}
+                        onChange={(patterns) =>
+                          update({ watcher: { presets: { [preset.id]: { patterns } } } })
+                        }
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+
+              <div className="rounded-xl border border-border/80 bg-app/35 p-3.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-[12px] font-semibold text-text">Custom Rules</h3>
+                  <span className="rounded-full border border-border bg-white/[0.03] px-1.5 py-0.5 text-[10px] tabular-nums text-faint">
+                    {settings.watcher.customPatterns.length}
+                  </span>
+                  <span className="text-[10px] text-faint">
+                    {settings.watcher.customPatterns.length > 0 ? 'Always active' : 'None yet'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[10.5px] leading-relaxed text-faint">
+                  Your own folder names, relative paths (e.g. logs/archive), or globs (e.g.
+                  *.log). Case-insensitive at any nesting depth.
+                </p>
+                <div className="mt-2.5">
+                  <PatternChips
+                    patterns={settings.watcher.customPatterns}
+                    addLabel="Add custom ignore pattern"
+                    onChange={(customPatterns) => update({ watcher: { customPatterns } })}
+                  />
+                </div>
+              </div>
             </SettingsSection>
           </div>
         </div>

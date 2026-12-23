@@ -5,6 +5,104 @@ export type MarkdownMaxWidth = 'comfortable' | 'wide' | 'full'
 export type DiffDefaultMode = 'split' | 'unified'
 export type TerminalCursorStyle = 'bar' | 'block' | 'underline'
 
+export type WatcherIgnorePresetId =
+  | 'general'
+  | 'javascript'
+  | 'rust'
+  | 'python'
+  | 'jvm'
+  | 'swift_cpp'
+  | 'dotnet_go'
+
+export interface WatcherIgnorePreset {
+  id: WatcherIgnorePresetId
+  label: string
+  description: string
+  defaultEnabled: boolean
+  defaultPatterns: readonly string[]
+}
+
+export const WATCHER_IGNORE_PRESETS: readonly WatcherIgnorePreset[] = [
+  {
+    id: 'general',
+    label: 'System & VCS',
+    description: 'Git internals, OS metadata, and generic cache folders.',
+    defaultEnabled: true,
+    defaultPatterns: ['.git/objects', '.git/logs', '.DS_Store', 'Thumbs.db', '.cache'],
+  },
+  {
+    id: 'javascript',
+    label: 'JavaScript / TypeScript',
+    description: 'Dependencies, build output, bundler and test caches.',
+    defaultEnabled: true,
+    defaultPatterns: [
+      'node_modules',
+      'dist',
+      '.next',
+      '.nuxt',
+      '.turbo',
+      '.pnpm-store',
+      '.vite',
+      '.output',
+      'coverage',
+    ],
+  },
+  {
+    id: 'rust',
+    label: 'Rust',
+    description: 'Cargo build artifacts.',
+    defaultEnabled: true,
+    defaultPatterns: ['target'],
+  },
+  {
+    id: 'python',
+    label: 'Python',
+    description: 'Virtual environments, bytecode, and tool caches.',
+    defaultEnabled: true,
+    defaultPatterns: [
+      '.venv',
+      'venv',
+      '__pycache__',
+      '.pytest_cache',
+      '.mypy_cache',
+      '.ruff_cache',
+      '*.pyc',
+      '*.egg-info',
+    ],
+  },
+  {
+    id: 'jvm',
+    label: 'Java / Kotlin',
+    description: 'Gradle caches, compiled classes, and build outputs.',
+    defaultEnabled: true,
+    defaultPatterns: ['.gradle', 'build', 'out', '*.class'],
+  },
+  {
+    id: 'swift_cpp',
+    label: 'Swift / C / C++',
+    description: 'Derived data, pods, CMake builds, and object files.',
+    defaultEnabled: true,
+    defaultPatterns: ['DerivedData', 'Pods', '.build', 'cmake-build-*', '*.o'],
+  },
+  {
+    id: 'dotnet_go',
+    label: '.NET / Go / PHP',
+    description: 'Enable only if these directories are generated rather than source scripts.',
+    defaultEnabled: false,
+    defaultPatterns: ['bin', 'obj', 'vendor'],
+  },
+]
+
+export interface WatcherIgnorePresetSettings {
+  enabled: boolean
+  patterns: string[]
+}
+
+export interface WatcherSettings {
+  presets: Record<WatcherIgnorePresetId, WatcherIgnorePresetSettings>
+  customPatterns: string[]
+}
+
 export interface FarledgeSettings {
   ui: {
     fontFamily: string
@@ -36,6 +134,7 @@ export interface FarledgeSettings {
   explorer: {
     showHiddenFiles: boolean
   }
+  watcher: WatcherSettings
 }
 
 export interface PartialSettingsPatch {
@@ -46,6 +145,12 @@ export interface PartialSettingsPatch {
   diff?: Partial<FarledgeSettings['diff']>
   terminal?: Partial<FarledgeSettings['terminal']>
   explorer?: Partial<FarledgeSettings['explorer']>
+  watcher?: {
+    presets?: Partial<
+      Record<WatcherIgnorePresetId, Partial<WatcherIgnorePresetSettings>>
+    >
+    customPatterns?: string[]
+  }
 }
 
 export interface SettingsSnapshot {
@@ -56,6 +161,8 @@ export interface SettingsSnapshot {
 const SETTINGS_KEY = 'farledge.settings.v1'
 const LEGACY_SHOW_HIDDEN_KEY = 'farledge.explorer.showHidden'
 const MAX_FONT_FAMILY_LENGTH = 200
+const MAX_IGNORE_PATTERN_LENGTH = 200
+const MAX_IGNORE_PATTERNS = 200
 
 export const DEFAULT_SANS_STACK =
   '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif'
@@ -93,7 +200,73 @@ export const DEFAULT_SETTINGS: FarledgeSettings = {
   explorer: {
     showHiddenFiles: false,
   },
+  watcher: {
+    presets: Object.fromEntries(
+      WATCHER_IGNORE_PRESETS.map((preset) => [
+        preset.id,
+        {
+          enabled: preset.defaultEnabled,
+          patterns: [...preset.defaultPatterns],
+        },
+      ]),
+    ) as Record<WatcherIgnorePresetId, WatcherIgnorePresetSettings>,
+    customPatterns: [],
+  },
 }
+
+/** Normalize one watcher ignore pattern (slash separators, relative form). */
+export function normalizeIgnorePattern(raw: string): string {
+  let value = raw.trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  while (value.startsWith('./') || value.startsWith('/')) {
+    value = value.startsWith('./') ? value.slice(2) : value.slice(1)
+  }
+  return value.replace(/\/+$/, '')
+}
+
+export function normalizeIgnorePatternList(
+  input: unknown,
+  fallback: readonly string[],
+): string[] {
+  if (!Array.isArray(input)) return [...fallback]
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of input) {
+    if (typeof item !== 'string') continue
+    const normalized = normalizeIgnorePattern(item).slice(0, MAX_IGNORE_PATTERN_LENGTH)
+    if (!normalized) continue
+    const key = normalized.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(normalized)
+    if (result.length >= MAX_IGNORE_PATTERNS) break
+  }
+  return result
+}
+
+export function resolveActiveIgnorePatterns(watcher: WatcherSettings): string[] {
+  const result: string[] = []
+  const seen = new Set<string>()
+  const add = (patterns: readonly string[]) => {
+    for (const raw of patterns) {
+      const pattern = normalizeIgnorePattern(raw)
+      if (!pattern) continue
+      const key = pattern.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(pattern)
+    }
+  }
+  for (const preset of WATCHER_IGNORE_PRESETS) {
+    const state = watcher.presets[preset.id]
+    if (state?.enabled) add(state.patterns)
+  }
+  add(watcher.customPatterns)
+  return result
+}
+
+export const DEFAULT_WATCHER_IGNORE_PATTERNS: string[] = resolveActiveIgnorePatterns(
+  DEFAULT_SETTINGS.watcher,
+)
 
 /** Sanitize a user-supplied font family list and append the app fallback. */
 export function resolveFontStack(custom: string, fallback: string): string {
@@ -185,6 +358,21 @@ function normalizeSettings(input: unknown, base: FarledgeSettings): FarledgeSett
   const diff = isRecord(root.diff) ? root.diff : {}
   const terminal = isRecord(root.terminal) ? root.terminal : {}
   const explorer = isRecord(root.explorer) ? root.explorer : {}
+  const watcher = isRecord(root.watcher) ? root.watcher : {}
+  const watcherPresets = isRecord(watcher.presets) ? watcher.presets : {}
+  const presets = {} as Record<WatcherIgnorePresetId, WatcherIgnorePresetSettings>
+  for (const preset of WATCHER_IGNORE_PRESETS) {
+    const rawPreset = watcherPresets[preset.id]
+    const incoming: Record<string, unknown> = isRecord(rawPreset) ? rawPreset : {}
+    const basePreset = base.watcher.presets[preset.id] ?? {
+      enabled: preset.defaultEnabled,
+      patterns: [...preset.defaultPatterns],
+    }
+    presets[preset.id] = {
+      enabled: asBoolean(incoming.enabled, basePreset.enabled),
+      patterns: normalizeIgnorePatternList(incoming.patterns, basePreset.patterns),
+    }
+  }
 
   return {
     ui: {
@@ -235,6 +423,28 @@ function normalizeSettings(input: unknown, base: FarledgeSettings): FarledgeSett
         base.explorer.showHiddenFiles,
       ),
     },
+    watcher: {
+      presets,
+      customPatterns: normalizeIgnorePatternList(
+        watcher.customPatterns,
+        base.watcher.customPatterns,
+      ),
+    },
+  }
+}
+
+function cloneWatcherSettings(watcher: WatcherSettings): WatcherSettings {
+  const presets = {} as Record<WatcherIgnorePresetId, WatcherIgnorePresetSettings>
+  for (const preset of WATCHER_IGNORE_PRESETS) {
+    const current = watcher.presets[preset.id]
+    presets[preset.id] = {
+      enabled: current?.enabled ?? preset.defaultEnabled,
+      patterns: [...(current?.patterns ?? preset.defaultPatterns)],
+    }
+  }
+  return {
+    presets,
+    customPatterns: [...watcher.customPatterns],
   }
 }
 
@@ -247,6 +457,7 @@ function cloneSettings(settings: FarledgeSettings): FarledgeSettings {
     diff: { ...settings.diff },
     terminal: { ...settings.terminal },
     explorer: { ...settings.explorer },
+    watcher: cloneWatcherSettings(settings.watcher),
   }
 }
 

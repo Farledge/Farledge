@@ -94,6 +94,10 @@ export function unwatchProject(root: string): Promise<void> {
   return invoke<void>('unwatch_project', { root })
 }
 
+export function setWatcherIgnorePatterns(patterns: string[]): Promise<void> {
+  return invoke<void>('set_watcher_ignore_patterns', { patterns })
+}
+
 export function listenFsChanged(
   handler: (payload: FsChangedPayload) => void,
 ): Promise<UnlistenFn> {

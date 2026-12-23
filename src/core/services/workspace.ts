@@ -4,11 +4,13 @@ import {
   canonicalizeRoot,
   createWindow,
   listenFsChanged,
+  setWatcherIgnorePatterns,
   unwatchProject,
   watchProject,
 } from '../ipc/fs'
 import { basename, stripTrailingSep } from '../../lib/path'
 import { SnapshotNotifier } from '../store'
+import { resolveActiveIgnorePatterns, type WatcherSettings } from './settings'
 
 export interface RecentProject {
   root: string
@@ -73,6 +75,7 @@ interface ProjectScopeConfig {
   root: string
   onFileChange: (payload: FsChangedPayload) => void
   onWatcherError: (message: string) => void
+  waitForIgnoreSync: () => Promise<void>
 }
 
 /**
@@ -90,7 +93,7 @@ const watchReleases = new Map<string, Promise<void>>()
 const projectScope = {
   name: 'farledge/project-scope',
   apply(ctx: Context, config: ProjectScopeConfig) {
-    const { root, onFileChange, onWatcherError } = config
+    const { root, onFileChange, onWatcherError, waitForIgnoreSync } = config
     ctx.effect(() => {
       let disposed = false
       let unlisten: (() => void) | undefined
@@ -98,6 +101,8 @@ const projectScope = {
 
       const start = async () => {
         await watchReleases.get(root)
+        if (disposed) return
+        await waitForIgnoreSync()
         if (disposed) return
         try {
           await watchProject(root)
@@ -149,6 +154,8 @@ export class WorkspaceService extends Service {
   private readonly projectFibers = new Map<string, Fiber>()
   private readonly openingInputs = new Map<string, Promise<void>>()
   private snapshot: WorkspaceSnapshot
+  private watcherIgnoreKey: string | null = null
+  private watcherIgnoreSync: Promise<void> = Promise.resolve()
 
   private readonly notifier = new SnapshotNotifier('workspace')
   private readonly activeListeners = new Set<(root: string | null) => void>()
@@ -186,6 +193,41 @@ export class WorkspaceService extends Service {
       window.addEventListener('storage', onStorage)
       return () => window.removeEventListener('storage', onStorage)
     }, 'workspace:recent-storage-sync')
+
+    // Keep the Rust watcher's ignore matcher in sync with settings, including
+    // changes arriving from another window through SettingsService.
+    const settings = this.host.get('settings')
+    if (settings) {
+      this.syncWatcherIgnores(settings.getSnapshot().settings.watcher)
+      this.host.effect(
+        () =>
+          settings.subscribe(() => {
+            this.syncWatcherIgnores(settings.getSnapshot().settings.watcher)
+          }),
+        'workspace:watcher-ignore-sync',
+      )
+    }
+  }
+
+  private async waitForWatcherIgnoreSync(): Promise<void> {
+    let pending = this.watcherIgnoreSync
+    await pending
+    while (pending !== this.watcherIgnoreSync) {
+      pending = this.watcherIgnoreSync
+      await pending
+    }
+  }
+
+  private syncWatcherIgnores(watcher: WatcherSettings): void {
+    const patterns = resolveActiveIgnorePatterns(watcher)
+    const key = JSON.stringify(patterns)
+    if (key === this.watcherIgnoreKey) return
+    this.watcherIgnoreKey = key
+    this.watcherIgnoreSync = this.watcherIgnoreSync
+      .then(() => setWatcherIgnorePatterns(patterns))
+      .catch((error) => {
+        console.error('[farledge] failed to sync watcher ignore patterns', error)
+      })
   }
 
   // ---- reactive state -----------------------------------------------------
@@ -256,6 +298,7 @@ export class WorkspaceService extends Service {
       root,
       onFileChange: (payload) => this.notifyChange(payload),
       onWatcherError: (message) => this.setWatcherError(root, message),
+      waitForIgnoreSync: () => this.waitForWatcherIgnoreSync(),
     })
     this.projectFibers.set(root, fiber)
     void fiber.settle().then((settled) => {
