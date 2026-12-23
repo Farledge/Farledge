@@ -1,0 +1,879 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Context } from 'cordis'
+import type { DirEntry, FileReadResult, FsChangedPayload } from '../ipc/fs'
+import { readTextFile, writeTextFile } from '../ipc/fs'
+import { confirmAction } from '../dialog'
+import type { FileHandler, MatchInput } from './fileHandlers'
+import { TabService, type SelectionProvider } from './tabs'
+
+vi.mock('../ipc/fs', () => ({
+  readTextFile: vi.fn(),
+  writeTextFile: vi.fn(),
+}))
+
+vi.mock('../dialog', () => ({
+  confirmAction: vi.fn(),
+}))
+
+const mockedReadTextFile = vi.mocked(readTextFile)
+const mockedWriteTextFile = vi.mocked(writeTextFile)
+const mockedConfirmAction = vi.mocked(confirmAction)
+
+class FakeWorkspace {
+  private readonly activeListeners = new Set<(root: string | null) => void>()
+  private readonly closeListeners = new Set<(root: string) => void>()
+  private readonly changeListeners = new Set<(payload: FsChangedPayload) => void>()
+
+  onActiveChange(listener: (root: string | null) => void): () => void {
+    this.activeListeners.add(listener)
+    return () => {
+      this.activeListeners.delete(listener)
+    }
+  }
+
+  onProjectClose(listener: (root: string) => void): () => void {
+    this.closeListeners.add(listener)
+    return () => {
+      this.closeListeners.delete(listener)
+    }
+  }
+
+  onChange(listener: (payload: FsChangedPayload) => void): () => void {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  emitActive(root: string | null): void {
+    for (const listener of [...this.activeListeners]) listener(root)
+  }
+
+  emitClose(root: string): void {
+    for (const listener of [...this.closeListeners]) listener(root)
+  }
+
+  emitChange(root: string, paths: string[]): void {
+    for (const listener of [...this.changeListeners]) listener({ root, paths })
+  }
+}
+
+function makeHandler(overrides: Partial<FileHandler> & Pick<FileHandler, 'id'>): FileHandler {
+  return {
+    label: overrides.id,
+    priority: 0,
+    match: () => false,
+    loadViewer: () => Promise.reject(new Error('not used in tests')),
+    ...overrides,
+  }
+}
+
+class FakeFileHandlers {
+  private readonly handlers = new Map<string, FileHandler>()
+
+  constructor() {
+    this.handlers.set('text', makeHandler({ id: 'text', canEdit: true }))
+    this.handlers.set('readonly', makeHandler({ id: 'readonly', canEdit: false }))
+    this.handlers.set('custom', makeHandler({ id: 'custom', isFile: false }))
+  }
+
+  get(id: string): FileHandler | undefined {
+    return this.handlers.get(id)
+  }
+
+  resolve(entry: MatchInput): FileHandler | undefined {
+    if (entry.extension === 'unknown') return undefined
+    if (entry.extension === 'bin') return this.handlers.get('readonly')
+    return this.handlers.get('text')
+  }
+}
+
+function makeEntry(root: string, relativePath: string, overrides: Partial<DirEntry> = {}): DirEntry {
+  const name = relativePath.split('/').pop() ?? relativePath
+  const dot = name.lastIndexOf('.')
+  const extension = dot > 0 ? name.slice(dot + 1) : null
+  return {
+    name,
+    path: `${root}/${relativePath}`,
+    relativePath,
+    isDir: false,
+    size: 10,
+    modifiedMs: null,
+    extension,
+    ...overrides,
+  }
+}
+
+function makeDisk(
+  version: string,
+  content = 'disk content',
+  overrides: Partial<FileReadResult> = {},
+): FileReadResult {
+  return {
+    content,
+    size: content.length,
+    modifiedMs: null,
+    binary: false,
+    tooLarge: false,
+    version,
+    ...overrides,
+  }
+}
+
+let ctx: Context
+let workspace: FakeWorkspace
+let fileHandlers: FakeFileHandlers
+let service: TabService
+
+beforeEach(() => {
+  mockedReadTextFile.mockReset()
+  mockedWriteTextFile.mockReset()
+  mockedConfirmAction.mockReset()
+  mockedReadTextFile.mockResolvedValue(makeDisk('v1'))
+  mockedWriteTextFile.mockResolvedValue({ conflict: false, version: 'v2', size: 0 })
+  mockedConfirmAction.mockResolvedValue(false)
+
+  workspace = new FakeWorkspace()
+  fileHandlers = new FakeFileHandlers()
+  ctx = new Context()
+  const provide = (ctx as unknown as { provide(name: string, value: unknown): void }).provide
+  provide.call(ctx, 'workspace', workspace)
+  provide.call(ctx, 'fileHandlers', fileHandlers)
+  service = new TabService(ctx)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+async function flushMicrotasks(rounds = 12): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) await Promise.resolve()
+}
+
+function openTextTab(root: string, relativePath = 'src/app.ts'): { entry: DirEntry; id: string } {
+  const entry = makeEntry(root, relativePath)
+  const id = service.openFile(root, entry)
+  if (!id) throw new Error('failed to open tab')
+  return { entry, id }
+}
+
+describe('TabService.openFile and openCustom', () => {
+  it('rejects directories and unresolved handlers', () => {
+    const root = '/project'
+    expect(service.openFile(root, makeEntry(root, 'src', { isDir: true }))).toBeNull()
+    expect(service.openFile(root, makeEntry(root, 'data.unknown'))).toBeNull()
+    expect(service.getSnapshot().tabs).toEqual([])
+  })
+
+  it('opens a file tab and deduplicates by path', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const entry = makeEntry(root, 'src/app.ts', { size: 42 })
+    const id = service.openFile(root, entry)
+    expect(id).toBe(entry.path)
+
+    expect(service.getSnapshot().tabs).toHaveLength(1)
+    expect(service.getActiveTab()).toMatchObject({
+      id: entry.path,
+      root,
+      path: entry.path,
+      relativePath: 'src/app.ts',
+      name: 'app.ts',
+      extension: 'ts',
+      handlerId: 'text',
+      mode: 'view',
+      dirty: false,
+      size: 42,
+      kind: 'file',
+      externalChange: false,
+      externalRevision: 0,
+    })
+
+    const second = openTextTab(root, 'src/other.ts')
+    expect(service.getActiveTab()?.id).toBe(second.id)
+
+    expect(service.openFile(root, entry)).toBe(id)
+    expect(service.getSnapshot().tabs).toHaveLength(2)
+    expect(service.getActiveTab()?.id).toBe(id)
+  })
+
+  it('opens custom tabs with defaults and explicit options, deduplicating by id', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+
+    const defaultId = service.openCustom({
+      id: 'custom-default',
+      root,
+      handlerId: 'custom',
+      path: `${root}/custom-a`,
+      relativePath: 'custom-a',
+      name: 'Custom A',
+      kind: 'custom',
+    })
+    expect(defaultId).toBe('custom-default')
+    expect(service.getActiveTab()).toMatchObject({
+      id: 'custom-default',
+      extension: null,
+      mode: 'view',
+      dirty: false,
+      size: 0,
+      kind: 'custom',
+    })
+
+    const explicitId = service.openCustom({
+      id: 'custom-explicit',
+      root,
+      handlerId: 'custom',
+      path: `${root}/custom-b`,
+      relativePath: 'custom-b',
+      name: 'Custom B',
+      extension: 'bin',
+      kind: 'diff',
+      meta: { side: 'original' },
+      badge: 'WT',
+      badgeTone: 'info',
+      tooltip: 'Working tree diff',
+      size: 99,
+      mode: 'edit',
+    })
+    expect(explicitId).toBe('custom-explicit')
+    expect(service.getActiveTab()).toMatchObject({
+      id: 'custom-explicit',
+      extension: 'bin',
+      kind: 'diff',
+      meta: { side: 'original' },
+      badge: 'WT',
+      badgeTone: 'info',
+      tooltip: 'Working tree diff',
+      size: 99,
+      mode: 'edit',
+    })
+
+    const listener = vi.fn()
+    service.subscribe(listener)
+    expect(
+      service.openCustom({
+        id: 'custom-default',
+        root,
+        handlerId: 'custom',
+        path: `${root}/custom-a`,
+        relativePath: 'custom-a',
+        name: 'Custom A',
+        kind: 'custom',
+      }),
+    ).toBe('custom-default')
+    expect(service.getActiveTab()?.id).toBe('custom-default')
+    expect(listener).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes tabs and activates a neighbor, respecting dirty confirmation', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const first = openTextTab(root, 'src/a.ts')
+    const second = openTextTab(root, 'src/b.ts')
+    service.setDraft(second.id, 'draft')
+    service.setDirty(second.id, true)
+
+    mockedConfirmAction.mockResolvedValueOnce(false)
+    await expect(service.closeTab(second.id, false, root)).resolves.toBe(false)
+    expect(service.getTab(second.id, root)).toBeDefined()
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    await expect(service.closeTab(second.id, false, root)).resolves.toBe(true)
+    expect(service.getTab(second.id, root)).toBeUndefined()
+    expect(service.getSnapshot().activeTabId).toBe(first.id)
+
+    await expect(service.closeTab(first.id, true, root)).resolves.toBe(true)
+    expect(service.getSnapshot().tabs).toEqual([])
+    expect(service.getSnapshot().activeTabId).toBeNull()
+    await expect(service.closeTab('missing', true, root)).resolves.toBe(false)
+  })
+})
+
+describe('TabService active tab and modes', () => {
+  it('sets the active tab and ignores unknown ids', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const first = openTextTab(root, 'src/a.ts')
+    const second = openTextTab(root, 'src/b.ts')
+    expect(service.getSnapshot().activeTabId).toBe(second.id)
+
+    service.setActive(first.id, root)
+    expect(service.getSnapshot().activeTabId).toBe(first.id)
+
+    const listener = vi.fn()
+    service.subscribe(listener)
+    service.setActive(first.id, root)
+    service.setActive('missing', root)
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('toggles modes only when the handler allows editing', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const editable = openTextTab(root, 'src/app.ts')
+    service.setMode(editable.id, 'view', root)
+    service.setMode(editable.id, 'edit', root)
+    expect(service.getTab(editable.id, root)?.mode).toBe('edit')
+    service.setMode(editable.id, 'view', root)
+    expect(service.getTab(editable.id, root)?.mode).toBe('view')
+
+    service.toggleMode(editable.id, root)
+    expect(service.getTab(editable.id, root)?.mode).toBe('edit')
+    service.toggleMode(editable.id, root)
+    expect(service.getTab(editable.id, root)?.mode).toBe('view')
+
+    service.toggleMode('missing', root)
+    expect(service.getTab('missing', root)).toBeUndefined()
+
+    const readonlyEntry = makeEntry(root, 'src/data.bin')
+    const readonlyId = service.openFile(root, readonlyEntry)
+    expect(readonlyId).not.toBeNull()
+    expect(service.getTab(readonlyId!, root)?.handlerId).toBe('readonly')
+
+    service.setMode(readonlyId!, 'edit', root)
+    expect(service.getTab(readonlyId!, root)?.mode).toBe('view')
+    service.toggleMode(readonlyId!, root)
+    expect(service.getTab(readonlyId!, root)?.mode).toBe('view')
+
+    service.setActive(editable.id, root)
+    service.toggleActiveMode()
+    expect(service.getTab(editable.id, root)?.mode).toBe('edit')
+  })
+})
+
+describe('TabService selection providers', () => {
+  const selection = (text: string) => ({
+    startLine: 2,
+    endLine: 3,
+    column: 5,
+    hasSelection: text.length > 0,
+    getText: () => text,
+  })
+
+  it('registers and reads selections for the active tab or an explicit id/root', () => {
+    const rootA = '/a'
+    const rootB = '/b'
+    workspace.emitActive(rootA)
+    const a = openTextTab(rootA, 'src/a.ts')
+    workspace.emitActive(rootB)
+    const b = openTextTab(rootB, 'src/b.ts')
+
+    const providerA: SelectionProvider = () => selection('selection A')
+    const providerB: SelectionProvider = () => selection('selection B')
+    const expectSelection = (
+      actual: ReturnType<TabService['getSelection']>,
+      text: string,
+    ): void => {
+      expect(actual).toMatchObject({ startLine: 2, endLine: 3, column: 5, hasSelection: true })
+      expect(actual?.getText()).toBe(text)
+    }
+
+    service.setSelectionProvider(a.id, providerA, rootA)
+    service.setSelectionProvider(b.id, providerB, rootB)
+
+    expectSelection(service.getSelection(undefined, rootB), 'selection B')
+    expectSelection(service.getSelection(a.id, rootA), 'selection A')
+    expectSelection(service.getSelection(b.id), 'selection B')
+    expectSelection(service.getSelection(), 'selection B')
+
+    workspace.emitActive(rootA)
+    expectSelection(service.getSelection(), 'selection A')
+
+    service.setSelectionProvider(b.id, () => null, rootB)
+    expect(service.getSelection(b.id, rootB)).toBeNull()
+
+    service.setSelectionProvider(b.id, () => {
+      throw new Error('provider failed')
+    }, rootB)
+    expect(service.getSelection(b.id, rootB)).toBeNull()
+
+    service.setSelectionProvider(b.id, null, rootB)
+    expect(service.getSelection(b.id, rootB)).toBeNull()
+    service.setSelectionProvider('missing', providerB, rootB)
+    expect(service.getSelection('missing', rootB)).toBeNull()
+    expectSelection(service.getSelection(), 'selection A')
+  })
+
+  it('clears selection providers on tab close and project close', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const entry = makeEntry(root, 'src/app.ts')
+    const id = service.openFile(root, entry)!
+    service.setSelectionProvider(id, () => selection('live'), root)
+    expect(service.getSelection()?.getText()).toBe('live')
+
+    await service.closeTab(id, true, root)
+    expect(service.getSelection(id, root)).toBeNull()
+
+    const reopened = service.openFile(root, entry)!
+    expect(service.getSelection(reopened, root)).toBeNull()
+
+    service.setSelectionProvider(reopened, () => selection('reopened'), root)
+    expect(service.getSelection(reopened, root)?.getText()).toBe('reopened')
+
+    workspace.emitClose(root)
+    workspace.emitActive(root)
+    const again = service.openFile(root, entry)!
+    expect(service.getSelection(again, root)).toBeNull()
+  })
+})
+
+describe('TabService reveal handlers and pending reveals', () => {
+  it('calls a mounted reveal handler immediately and clears pending state', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    const handler = vi.fn()
+    service.setRevealHandler(id, handler, root)
+
+    service.revealLine(id, 2, 5, root)
+    expect(handler).toHaveBeenCalledWith(2, 5)
+    expect(service.consumePendingReveal(id, root)).toBeNull()
+
+    service.revealLine(id, 7, undefined, root)
+    expect(handler).toHaveBeenLastCalledWith(7, undefined)
+  })
+
+  it('queues reveals when no handler is mounted and consumes them once', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    const listener = vi.fn()
+    service.subscribe(listener)
+
+    service.revealLine(id, 10, 12, root)
+    expect(service.consumePendingReveal(id, root)).toEqual({ startLine: 10, endLine: 12 })
+    expect(service.consumePendingReveal(id, root)).toBeNull()
+    expect(listener).not.toHaveBeenCalled()
+
+    service.revealLine(id, 3, undefined, root)
+    service.revealLine(id, 4, 6, root)
+    expect(service.consumePendingReveal(id, root)).toEqual({ startLine: 4, endLine: 6 })
+
+    service.revealLine(id, 9, undefined, root)
+    const handler = vi.fn()
+    service.setRevealHandler(id, handler, root)
+    service.revealLine(id, 1, 2, root)
+    expect(handler).toHaveBeenCalledWith(1, 2)
+    expect(service.consumePendingReveal(id, root)).toBeNull()
+
+    service.setRevealHandler(id, null, root)
+    service.revealLine(id, 11, undefined, root)
+    expect(service.consumePendingReveal(id, root)).toEqual({ startLine: 11, endLine: undefined })
+    expect(service.consumePendingReveal('missing', root)).toBeNull()
+  })
+
+  it('catches errors from reveal handlers', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setRevealHandler(id, () => {
+      throw new Error('reveal failed')
+    }, root)
+    expect(() => service.revealLine(id, 1, undefined, root)).not.toThrow()
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears pending reveals and handlers on tab close and project close', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { entry, id } = openTextTab(root)
+    service.revealLine(id, 8, 9, root)
+    await service.closeTab(id, true, root)
+    expect(service.consumePendingReveal(id, root)).toBeNull()
+
+    const reopened = service.openFile(root, entry)!
+    service.revealLine(reopened, 5, undefined, root)
+    workspace.emitClose(root)
+    workspace.emitActive(root)
+    expect(service.consumePendingReveal(reopened, root)).toBeNull()
+    const again = service.openFile(root, entry)!
+    expect(service.consumePendingReveal(again, root)).toBeNull()
+  })
+})
+
+describe('TabService.showNotice', () => {
+  it('sets a notice and auto-clears it after the timeout', () => {
+    vi.useFakeTimers()
+    service.showNotice('Saved', 1000)
+    expect(service.getSnapshot().notice).toBe('Saved')
+    vi.advanceTimersByTime(999)
+    expect(service.getSnapshot().notice).toBe('Saved')
+    vi.advanceTimersByTime(1)
+    expect(service.getSnapshot().notice).toBeNull()
+  })
+
+  it('uses the default duration and replaces earlier notices and timers', () => {
+    vi.useFakeTimers()
+    service.showNotice('Default')
+    vi.advanceTimersByTime(2399)
+    expect(service.getSnapshot().notice).toBe('Default')
+    vi.advanceTimersByTime(1)
+    expect(service.getSnapshot().notice).toBeNull()
+
+    service.showNotice('First', 1000)
+    vi.advanceTimersByTime(500)
+    service.showNotice('Second', 2000)
+    vi.advanceTimersByTime(1000)
+    expect(service.getSnapshot().notice).toBe('Second')
+    vi.advanceTimersByTime(999)
+    expect(service.getSnapshot().notice).toBe('Second')
+    vi.advanceTimersByTime(1)
+    expect(service.getSnapshot().notice).toBeNull()
+  })
+})
+
+describe('TabService external changes', () => {
+  it('bumps externalRevision for a clean tab and ignores unrelated paths', () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    expect(service.getTab(id, root)?.externalRevision).toBe(0)
+
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    expect(service.getTab(id, root)).toMatchObject({
+      externalRevision: 1,
+      externalChange: false,
+      content: 'v1 content',
+      version: 'v1',
+    })
+
+    workspace.emitChange(root, [`${root}/src/other.ts`])
+    workspace.emitChange('/other-project', [`${root}/src/app.ts`])
+    expect(service.getTab(id, root)?.externalRevision).toBe(1)
+
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    expect(service.getTab(id, root)?.externalRevision).toBe(2)
+  })
+
+  it('raises externalChange for a dirty tab without discarding its draft or content', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'my unsaved draft', root)
+    service.setDirty(id, true, root)
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk changed'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+
+    expect(mockedReadTextFile).toHaveBeenCalledWith(root, `${root}/src/app.ts`)
+    expect(service.getTab(id, root)).toMatchObject({
+      externalChange: true,
+      dirty: true,
+      content: 'v1 content',
+      version: 'v1',
+    })
+    expect(service.getDraft(id, root)).toBe('my unsaved draft')
+  })
+
+  it('clears externalChange when compareWithDisk finds the tab version on disk', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'my unsaved draft', root)
+    service.setDirty(id, true, root)
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk changed'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(service.getTab(id, root)?.externalChange).toBe(true)
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v1', 'v1 content'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(service.getTab(id, root)).toMatchObject({
+      externalChange: false,
+      dirty: true,
+      content: 'v1 content',
+      version: 'v1',
+    })
+    expect(service.getDraft(id, root)).toBe('my unsaved draft')
+
+    const listener = vi.fn()
+    service.subscribe(listener)
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('does not reopen externalChange after a failed disk read', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'draft', root)
+    service.setDirty(id, true, root)
+
+    mockedReadTextFile.mockRejectedValue(new Error('deleted'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(service.getTab(id, root)?.externalChange).toBe(true)
+  })
+
+  it('reloadTab clears drafts, dirty, and externalChange while bumping externalRevision', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'draft', root)
+    service.setDirty(id, true, root)
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk changed'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(service.getTab(id, root)).toMatchObject({
+      dirty: true,
+      externalChange: true,
+      externalRevision: 0,
+    })
+
+    service.reloadTab(id, root)
+    expect(service.getTab(id, root)).toMatchObject({
+      dirty: false,
+      externalChange: false,
+      externalRevision: 1,
+    })
+    expect(service.getDraft(id, root)).toBeUndefined()
+
+    const customId = service.openCustom({
+      id: 'custom-tab',
+      root,
+      handlerId: 'custom',
+      path: `${root}/custom`,
+      relativePath: 'custom',
+      name: 'custom',
+      kind: 'custom',
+    })
+    service.setDraft(customId, 'keep', root)
+    service.reloadTab(customId, root)
+    expect(service.getDraft(customId, root)).toBe('keep')
+  })
+
+  it('dismissExternalChange rebases onto disk and clears dirty when the draft matches disk', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'same content', root)
+    service.setDirty(id, true, root)
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk v2'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+    expect(service.getTab(id, root)?.externalChange).toBe(true)
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'same content'))
+    await service.dismissExternalChange(id, root)
+    expect(service.getTab(id, root)).toMatchObject({
+      content: 'same content',
+      size: 'same content'.length,
+      version: 'v2',
+      dirty: false,
+      externalChange: false,
+    })
+    expect(service.getDraft(id, root)).toBeUndefined()
+  })
+
+  it('dismissExternalChange keeps dirty when the draft differs from disk', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'local edit', root)
+    service.setDirty(id, true, root)
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk v2'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk v2'))
+    await service.dismissExternalChange(id, root)
+    expect(service.getTab(id, root)).toMatchObject({
+      content: 'disk v2',
+      version: 'v2',
+      dirty: true,
+      externalChange: false,
+    })
+    expect(service.getDraft(id, root)).toBe('local edit')
+  })
+
+  it('dismissExternalChange handles unreadable or binary disk and missing externalChange', async () => {
+    const root = '/project'
+    workspace.emitActive(root)
+    const { id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'v1 content'), root)
+    service.setDraft(id, 'draft', root)
+    service.setDirty(id, true, root)
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'disk v2'))
+    workspace.emitChange(root, [`${root}/src/app.ts`])
+    await flushMicrotasks()
+
+    mockedReadTextFile.mockResolvedValue(makeDisk('v2', 'binary', { binary: true }))
+    await service.dismissExternalChange(id, root)
+    expect(service.getTab(id, root)).toMatchObject({
+      externalChange: false,
+      dirty: true,
+      content: 'v1 content',
+      version: 'v1',
+    })
+    expect(service.getDraft(id, root)).toBe('draft')
+
+    mockedReadTextFile.mockClear()
+    await service.dismissExternalChange(id, root)
+    expect(mockedReadTextFile).not.toHaveBeenCalled()
+  })
+})
+
+describe('TabService.saveTab conflicts', () => {
+  async function dirtyTab(root = '/project') {
+    workspace.emitActive(root)
+    const { entry, id } = openTextTab(root)
+    service.setLoadedContent(id, makeDisk('v1', 'original'), root)
+    service.setDraft(id, 'new content', root)
+    service.setDirty(id, true, root)
+    return { entry, id, root }
+  }
+
+  it('refuses to overwrite when the user cancels the conflict dialog', async () => {
+    const { id, root } = await dirtyTab()
+    mockedWriteTextFile.mockResolvedValueOnce({ conflict: true, version: 'disk-v2', size: 50 })
+    mockedConfirmAction.mockResolvedValueOnce(false)
+
+    await expect(service.saveTab(id, root)).resolves.toBe(false)
+    expect(mockedWriteTextFile).toHaveBeenCalledTimes(1)
+    expect(mockedWriteTextFile).toHaveBeenCalledWith(
+      root,
+      `${root}/src/app.ts`,
+      'new content',
+      'v1',
+    )
+    expect(mockedConfirmAction).toHaveBeenCalledTimes(1)
+    expect(String(mockedConfirmAction.mock.calls[0]?.[0])).toContain('app.ts')
+    expect(mockedConfirmAction.mock.calls[0]?.[1]).toMatchObject({
+      title: 'File Changed on Disk',
+      danger: true,
+      okLabel: 'Overwrite',
+    })
+    expect(service.getTab(id, root)).toMatchObject({
+      dirty: true,
+      externalChange: true,
+      content: 'original',
+      version: 'v1',
+    })
+    expect(service.getDraft(id, root)).toBe('new content')
+  })
+
+  it('overwrites after confirmation using the updated conflict version', async () => {
+    const { id, root } = await dirtyTab()
+    mockedWriteTextFile
+      .mockResolvedValueOnce({ conflict: true, version: 'disk-v2', size: 50 })
+      .mockResolvedValueOnce({ conflict: false, version: 'v3', size: 11 })
+    mockedConfirmAction.mockResolvedValueOnce(true)
+
+    await expect(service.saveTab(id, root)).resolves.toBe(true)
+    expect(mockedWriteTextFile).toHaveBeenCalledTimes(2)
+    expect(mockedWriteTextFile.mock.calls[0]).toEqual([
+      root,
+      `${root}/src/app.ts`,
+      'new content',
+      'v1',
+    ])
+    expect(mockedWriteTextFile.mock.calls[1]).toEqual([
+      root,
+      `${root}/src/app.ts`,
+      'new content',
+      'disk-v2',
+    ])
+    expect(mockedConfirmAction).toHaveBeenCalledTimes(1)
+    expect(service.getTab(id, root)).toMatchObject({
+      content: 'new content',
+      dirty: false,
+      externalChange: false,
+      size: 11,
+      version: 'v3',
+    })
+    expect(service.getDraft(id, root)).toBeUndefined()
+    expect(service.getSnapshot().saveError).toBeNull()
+    expect(service.getSnapshot().lastSavedAt).toEqual(expect.any(Number))
+  })
+
+  it('reports write errors through saveError and does not write clean tabs', async () => {
+    const { id, root } = await dirtyTab()
+    mockedWriteTextFile.mockRejectedValueOnce(new Error('disk full'))
+    await expect(service.saveTab(id, root)).resolves.toBe(false)
+    expect(service.getSnapshot().saveError).toBe('disk full')
+    expect(service.getTab(id, root)?.dirty).toBe(true)
+
+    service.clearSaveError()
+    expect(service.getSnapshot().saveError).toBeNull()
+
+    service.reloadTab(id, root)
+    mockedWriteTextFile.mockClear()
+    await expect(service.saveTab(id, root)).resolves.toBe(false)
+    expect(mockedWriteTextFile).not.toHaveBeenCalled()
+    await expect(service.saveTab('missing', root)).resolves.toBe(false)
+  })
+})
+
+describe('TabService multi-project isolation', () => {
+  it('closing project A leaves project B tabs, drafts, selection providers, and pending reveals intact', async () => {
+    const rootA = '/project-a'
+    const rootB = '/project-b'
+    workspace.emitActive(rootA)
+    const a = openTextTab(rootA, 'src/a.ts')
+    service.setDraft(a.id, 'draft A', rootA)
+    service.setDirty(a.id, true, rootA)
+    service.setSelectionProvider(a.id, () => ({
+      startLine: 1,
+      endLine: 1,
+      column: 1,
+      hasSelection: true,
+      getText: () => 'selection A',
+    }), rootA)
+    service.revealLine(a.id, 5, 6, rootA)
+
+    workspace.emitActive(rootB)
+    const b = openTextTab(rootB, 'src/b.ts')
+    service.setDraft(b.id, 'draft B', rootB)
+    service.setDirty(b.id, true, rootB)
+    const providerB: SelectionProvider = () => ({
+      startLine: 3,
+      endLine: 4,
+      column: 2,
+      hasSelection: true,
+      getText: () => 'selection B',
+    })
+    service.setSelectionProvider(b.id, providerB, rootB)
+    service.revealLine(b.id, 8, 9, rootB)
+
+    workspace.emitClose(rootA)
+
+    expect(service.getTab(a.id, rootA)).toBeUndefined()
+    expect(service.getDraft(a.id, rootA)).toBeUndefined()
+    expect(service.getSelection(a.id, rootA)).toBeNull()
+    expect(service.consumePendingReveal(a.id, rootA)).toBeNull()
+
+    expect(service.getTab(b.id, rootB)).toMatchObject({ dirty: true, path: `${rootB}/src/b.ts` })
+    expect(service.getDraft(b.id, rootB)).toBe('draft B')
+    const selectionB = service.getSelection(b.id, rootB)
+    expect(selectionB).toMatchObject({
+      startLine: 3,
+      endLine: 4,
+      column: 2,
+      hasSelection: true,
+    })
+    expect(selectionB?.getText()).toBe('selection B')
+    expect(service.consumePendingReveal(b.id, rootB)).toEqual({ startLine: 8, endLine: 9 })
+    expect(service.getSnapshot()).toMatchObject({
+      root: rootB,
+      activeTabId: b.id,
+      tabs: [expect.objectContaining({ id: b.id })],
+    })
+    expect(service.getSnapshot().dirtyCounts.get(rootA)).toBeUndefined()
+    expect(service.getSnapshot().dirtyCounts.get(rootB)).toBe(1)
+  })
+})
