@@ -2,24 +2,92 @@ import { describe, expect, it } from 'vitest'
 import { buildContextMenuActions, clampMenuPosition } from './treeContextMenu'
 
 describe('buildContextMenuActions', () => {
-  it('only offers Reload for file nodes', () => {
+  it('offers Copy, disabled Paste, and Reload for file nodes by default', () => {
     expect(buildContextMenuActions('file')).toEqual([
-      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: false },
-    ])
-  })
-
-  it('offers New File, New Folder, and Reload for folder nodes', () => {
-    expect(buildContextMenuActions('dir')).toEqual([
-      { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
-      { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: false },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: true,
+      },
       { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
     ])
   })
 
-  it('offers the same creation actions for the project root header', () => {
+  it('enables Paste for file nodes when the clipboard has an item', () => {
+    expect(buildContextMenuActions('file', { canPaste: true })).toEqual([
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: false },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: false,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ])
+  })
+
+  it('offers New File, New Folder, Copy, disabled Paste, and Reload for folder nodes', () => {
+    expect(buildContextMenuActions('dir')).toEqual([
+      { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
+      { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: true },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: true,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ])
+  })
+
+  it('enables Paste for folder nodes when the clipboard has an item', () => {
+    expect(buildContextMenuActions('dir', { canPaste: true })).toEqual([
+      { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
+      { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: true },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: false,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ])
+  })
+
+  it('offers New File, New Folder, disabled Paste, and Reload for the project root header', () => {
     expect(buildContextMenuActions('project')).toEqual([
       { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
       { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: true,
+        disabled: true,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ])
+  })
+
+  it('enables Paste for the project root header when the clipboard has an item', () => {
+    expect(buildContextMenuActions('project', { canPaste: true })).toEqual([
+      { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
+      { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: true,
+        disabled: false,
+      },
       { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
     ])
   })

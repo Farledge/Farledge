@@ -78,6 +78,31 @@ export function createEntry(
   return invoke<DirEntry>('create_entry', { root, parentDir, name, isDir })
 }
 
+export function copyEntry(
+  sourceRoot: string,
+  sourcePath: string,
+  destRoot: string,
+  destDir: string,
+): Promise<DirEntry> {
+  return invoke<DirEntry>('copy_entry', { sourceRoot, sourcePath, destRoot, destDir })
+}
+
+export function importEntries(
+  sourcePaths: string[],
+  destRoot: string,
+  destDir: string,
+): Promise<DirEntry[]> {
+  return invoke<DirEntry[]>('import_entries', { sourcePaths, destRoot, destDir })
+}
+
+export function writeClipboardFiles(root: string, paths: string[]): Promise<void> {
+  return invoke<void>('write_clipboard_files', { root, paths })
+}
+
+export function readClipboardFiles(): Promise<string[]> {
+  return invoke<string[]>('read_clipboard_files')
+}
+
 export function renameEntry(root: string, oldPath: string, newName: string): Promise<DirEntry> {
   return invoke<DirEntry>('rename_entry', { root, oldPath, newName })
 }

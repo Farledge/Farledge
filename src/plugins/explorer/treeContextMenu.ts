@@ -2,9 +2,14 @@ import type { DirEntry } from '../../core/ipc/fs'
 
 export type TreeContextMenuKind = 'project' | 'dir' | 'file'
 
-export type TreeContextMenuActionId = 'new-file' | 'new-folder' | 'reload'
+export type TreeContextMenuActionId = 'new-file' | 'new-folder' | 'copy' | 'paste' | 'reload'
 
-export type TreeContextMenuIcon = 'file-plus' | 'folder-plus' | 'refresh'
+export type TreeContextMenuIcon =
+  | 'file-plus'
+  | 'folder-plus'
+  | 'copy'
+  | 'paste'
+  | 'refresh'
 
 export interface TreeContextMenuActionDescriptor {
   id: TreeContextMenuActionId
@@ -12,6 +17,14 @@ export interface TreeContextMenuActionDescriptor {
   icon: TreeContextMenuIcon
   /** Draw a divider above this item. */
   separatorBefore: boolean
+  disabled?: boolean
+}
+
+export interface ExplorerClipboardItem {
+  projectRoot: string
+  path: string
+  name: string
+  isDir: boolean
 }
 
 export type TreeContextMenuTarget =
@@ -37,13 +50,49 @@ export interface Size {
 
 export const CONTEXT_MENU_VIEWPORT_MARGIN = 8
 
-export function buildContextMenuActions(kind: TreeContextMenuKind): TreeContextMenuActionDescriptor[] {
+export function buildContextMenuActions(
+  kind: TreeContextMenuKind,
+  options?: { canPaste?: boolean },
+): TreeContextMenuActionDescriptor[] {
+  const canPaste = options?.canPaste ?? false
   if (kind === 'file') {
-    return [{ id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: false }]
+    return [
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: false },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: !canPaste,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ]
+  }
+  if (kind === 'dir') {
+    return [
+      { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
+      { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: true },
+      {
+        id: 'paste',
+        label: 'Paste',
+        icon: 'paste',
+        separatorBefore: false,
+        disabled: !canPaste,
+      },
+      { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
+    ]
   }
   return [
     { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
     { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
+    {
+      id: 'paste',
+      label: 'Paste',
+      icon: 'paste',
+      separatorBefore: true,
+      disabled: !canPaste,
+    },
     { id: 'reload', label: 'Reload', icon: 'refresh', separatorBefore: true },
   ]
 }

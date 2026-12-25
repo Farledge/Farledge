@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { FilePlus2, FolderPlus, RefreshCw } from 'lucide-react'
+import { ClipboardPaste, Copy, FilePlus2, FolderPlus, RefreshCw } from 'lucide-react'
 import { useCordis } from '../../core/hooks/useCordis'
 import {
   buildContextMenuActions,
@@ -14,6 +14,7 @@ export interface TreeContextMenuProps {
   target: TreeContextMenuTarget
   x: number
   y: number
+  canPaste?: boolean
   scroller?: HTMLElement | null
   onAction: (actionId: TreeContextMenuActionId, target: TreeContextMenuTarget) => void
   onClose: () => void
@@ -22,6 +23,8 @@ export interface TreeContextMenuProps {
 const actionIcons: Record<TreeContextMenuIcon, typeof FilePlus2> = {
   'file-plus': FilePlus2,
   'folder-plus': FolderPlus,
+  copy: Copy,
+  paste: ClipboardPaste,
   refresh: RefreshCw,
 }
 
@@ -29,6 +32,7 @@ export function TreeContextMenu({
   target,
   x,
   y,
+  canPaste = false,
   scroller = null,
   onAction,
   onClose,
@@ -36,7 +40,10 @@ export function TreeContextMenu({
   const ctx = useCordis()
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [position, setPosition] = useState({ x, y })
-  const actions = useMemo(() => buildContextMenuActions(target.kind), [target.kind])
+  const actions = useMemo(
+    () => buildContextMenuActions(target.kind, { canPaste }),
+    [target.kind, canPaste],
+  )
 
   const closeRef = useRef(onClose)
   closeRef.current = onClose
@@ -77,7 +84,9 @@ export function TreeContextMenu({
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
       const menu = menuRef.current
       if (!menu) return
-      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+      const items = Array.from(
+        menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      )
       if (items.length === 0) return
       event.preventDefault()
       const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement)
@@ -144,8 +153,12 @@ export function TreeContextMenu({
             <button
               type="button"
               role="menuitem"
-              onClick={() => handleItemClick(action.id)}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[calc(12px*var(--ui-scale,1))] text-text outline-none hover:bg-hover focus-visible:bg-hover"
+              disabled={Boolean(action.disabled)}
+              onClick={() => {
+                if (action.disabled) return
+                handleItemClick(action.id)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[calc(12px*var(--ui-scale,1))] text-text outline-none hover:bg-hover focus-visible:bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
             >
               <Icon size={13.5} strokeWidth={1.8} className="shrink-0 text-muted" />
               <span className="min-w-0 flex-1 truncate">{action.label}</span>

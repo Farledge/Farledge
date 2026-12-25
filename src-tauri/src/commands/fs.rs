@@ -519,6 +519,183 @@ pub fn write_text_file_impl(
     Ok(saved)
 }
 
+/// Find a collision-free name for a copied item inside `dest_dir`.
+/// Files keep their extension (`foo.txt` -> `foo copy.txt`), while folders and
+/// dotfiles are never split on dots (`v1.0` -> `v1.0 copy`, `.gitignore` -> `.gitignore copy`).
+pub fn unique_copy_name(dest_dir: &Path, name: &str, is_dir: bool) -> Result<String, String> {
+    if fs::symlink_metadata(dest_dir.join(name)).is_err() {
+        return Ok(name.to_string());
+    }
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else {
+        match name.rfind('.') {
+            Some(index) if index > 0 => (&name[..index], &name[index..]),
+            _ => (name, ""),
+        }
+    };
+    for attempt in 1..=10_000u32 {
+        let candidate = if attempt == 1 {
+            format!("{stem} copy{ext}")
+        } else {
+            format!("{stem} copy {attempt}{ext}")
+        };
+        if fs::symlink_metadata(dest_dir.join(&candidate)).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err("Could not find an available copy name".into())
+}
+
+fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(from).map_err(|err| format!("Cannot read metadata: {err}"))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        #[cfg(unix)]
+        {
+            let link = fs::read_link(from).map_err(|err| format!("Cannot read symlink: {err}"))?;
+            std::os::unix::fs::symlink(&link, to)
+                .map_err(|err| format!("Cannot create symlink: {err}"))?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err("Copying symlinks is not supported on this platform".into());
+        }
+    }
+    if file_type.is_dir() {
+        fs::create_dir(to).map_err(|err| format!("Cannot create folder: {err}"))?;
+        let entries = fs::read_dir(from).map_err(|err| format!("Cannot read folder: {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Cannot read folder entry: {err}"))?;
+            copy_entry_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::copy(from, to).map_err(|err| format!("Cannot copy file: {err}"))?;
+    Ok(())
+}
+
+fn remove_failed_copy(target: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            let _ = fs::remove_file(target);
+        } else {
+            let _ = fs::remove_dir_all(target);
+        }
+    }
+}
+
+pub fn copy_entry_impl(
+    source_root: &str,
+    source_path: &str,
+    dest_root: &str,
+    dest_dir: &str,
+) -> Result<DirEntry, String> {
+    let src_root = canonical_root(source_root)?;
+    let dst_root = canonical_root(dest_root)?;
+    let src = match resolve_entry(&src_root, source_path) {
+        Ok(path) => path,
+        Err(err) => {
+            let candidate = if Path::new(source_path).is_absolute() {
+                PathBuf::from(source_path)
+            } else {
+                src_root.join(source_path)
+            };
+            if candidate.canonicalize().ok().as_deref() == Some(src_root.as_path()) {
+                return Err("Cannot copy the project root".into());
+            }
+            return Err(err);
+        }
+    };
+    if src == src_root {
+        return Err("Cannot copy the project root".into());
+    }
+    let dst_dir_path = resolve_existing(&dst_root, dest_dir)?;
+    if !dst_dir_path.is_dir() {
+        return Err("Destination is not a directory".into());
+    }
+    let src_meta =
+        fs::symlink_metadata(&src).map_err(|err| format!("Cannot read metadata: {err}"))?;
+    let src_type = src_meta.file_type();
+    if !src_type.is_symlink() && src_meta.is_dir() {
+        let src_canonical = src
+            .canonicalize()
+            .map_err(|err| format!("Cannot resolve source folder: {err}"))?;
+        if dst_dir_path.starts_with(&src_canonical) {
+            return Err("Cannot copy a folder into itself".into());
+        }
+    }
+    let source_is_dir = if src_type.is_symlink() {
+        fs::metadata(&src).map(|meta| meta.is_dir()).unwrap_or(false)
+    } else {
+        src_meta.is_dir()
+    };
+    let name = src
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| "Invalid file name".to_string())?;
+    let unique_name = unique_copy_name(&dst_dir_path, &name, source_is_dir)?;
+    let target = dst_dir_path.join(&unique_name);
+    if let Err(reason) = copy_entry_recursive(&src, &target) {
+        remove_failed_copy(&target);
+        return Err(reason);
+    }
+    build_entry(&dst_root, &target)
+}
+
+pub fn import_entries_impl(
+    source_paths: &[String],
+    dest_root: &str,
+    dest_dir: &str,
+) -> Result<Vec<DirEntry>, String> {
+    let dst_root = canonical_root(dest_root)?;
+    let dst_dir_path = resolve_existing(&dst_root, dest_dir)?;
+    if !dst_dir_path.is_dir() {
+        return Err("Destination is not a directory".into());
+    }
+    if source_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut imported = Vec::new();
+    for source_path in source_paths {
+        if source_path.is_empty() {
+            continue;
+        }
+        let src = PathBuf::from(source_path);
+        let src_meta = fs::symlink_metadata(&src)
+            .map_err(|err| format!("Source path not found: {err}"))?;
+        let src_type = src_meta.file_type();
+        if !src_type.is_symlink() && src_meta.is_dir() {
+            let src_canonical = src
+                .canonicalize()
+                .map_err(|err| format!("Cannot resolve source folder: {err}"))?;
+            if dst_dir_path.starts_with(&src_canonical) {
+                return Err("Cannot copy a folder into itself".into());
+            }
+        }
+        let source_is_dir = if src_type.is_symlink() {
+            fs::metadata(&src).map(|meta| meta.is_dir()).unwrap_or(false)
+        } else {
+            src_meta.is_dir()
+        };
+        let name = src
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| "Invalid file name".to_string())?;
+        let unique_name = unique_copy_name(&dst_dir_path, &name, source_is_dir)?;
+        let target = dst_dir_path.join(&unique_name);
+        if let Err(reason) = copy_entry_recursive(&src, &target) {
+            remove_failed_copy(&target);
+            return Err(reason);
+        }
+        imported.push(build_entry(&dst_root, &target)?);
+    }
+    Ok(imported)
+}
+
 pub fn create_entry_impl(
     root: &str,
     parent_dir: &str,
@@ -635,6 +812,25 @@ pub async fn rename_entry(root: String, old_path: String, new_name: String) -> R
 #[tauri::command]
 pub async fn delete_entry(root: String, path: String) -> Result<(), String> {
     blocking(move || delete_entry_impl(&root, &path)).await
+}
+
+#[tauri::command]
+pub async fn copy_entry(
+    source_root: String,
+    source_path: String,
+    dest_root: String,
+    dest_dir: String,
+) -> Result<DirEntry, String> {
+    blocking(move || copy_entry_impl(&source_root, &source_path, &dest_root, &dest_dir)).await
+}
+
+#[tauri::command]
+pub async fn import_entries(
+    source_paths: Vec<String>,
+    dest_root: String,
+    dest_dir: String,
+) -> Result<Vec<DirEntry>, String> {
+    blocking(move || import_entries_impl(&source_paths, &dest_root, &dest_dir)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -904,5 +1100,363 @@ mod tests {
         assert_eq!(png.mime, "image/png");
         let svg = read_binary_base64_impl(&root, &format!("{root}/vector.svg")).unwrap();
         assert_eq!(svg.mime, "image/svg+xml");
+    }
+
+    #[test]
+    fn copies_file_into_same_folder_with_numbered_collision_names() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "foo.txt", b"one");
+        let root = root_str(&dir);
+        let source = format!("{root}/foo.txt");
+
+        let first = copy_entry_impl(&root, &source, &root, &root).unwrap();
+        assert_eq!(first.name, "foo copy.txt");
+        assert_eq!(first.relative_path, "foo copy.txt");
+        assert!(!first.is_dir);
+        assert_eq!(fs::read_to_string(&first.path).unwrap(), "one");
+
+        let second = copy_entry_impl(&root, &source, &root, &root).unwrap();
+        assert_eq!(second.name, "foo copy 2.txt");
+        assert_eq!(second.relative_path, "foo copy 2.txt");
+        assert_eq!(fs::read_to_string(&second.path).unwrap(), "one");
+    }
+
+    #[test]
+    fn copies_dotfiles_and_extensionless_files_without_splitting_names() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".gitignore", b"dist\n");
+        write(dir.path(), "Makefile", b"all:\n");
+        let root = root_str(&dir);
+
+        let dotfile = copy_entry_impl(&root, &format!("{root}/.gitignore"), &root, &root).unwrap();
+        assert_eq!(dotfile.name, ".gitignore copy");
+        assert_eq!(fs::read_to_string(&dotfile.path).unwrap(), "dist\n");
+
+        let makefile = copy_entry_impl(&root, &format!("{root}/Makefile"), &root, &root).unwrap();
+        assert_eq!(makefile.name, "Makefile copy");
+        assert_eq!(fs::read_to_string(&makefile.path).unwrap(), "all:\n");
+    }
+
+    #[test]
+    fn copies_folders_recursively_and_preserves_dotted_folder_names() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/a.txt", b"a");
+        write(dir.path(), "src/nested/b.txt", b"b");
+        write(dir.path(), "src/.hidden", b"hidden");
+        fs::create_dir(dir.path().join("other")).unwrap();
+        write(dir.path(), "v1.0/inner.txt", b"inner");
+        let root = root_str(&dir);
+
+        let into_other = copy_entry_impl(
+            &root,
+            &format!("{root}/src"),
+            &root,
+            &format!("{root}/other"),
+        )
+        .unwrap();
+        assert_eq!(into_other.name, "src");
+        assert_eq!(into_other.relative_path, "other/src");
+        assert!(into_other.is_dir);
+        assert_eq!(fs::read_to_string(dir.path().join("other/src/a.txt")).unwrap(), "a");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("other/src/nested/b.txt")).unwrap(),
+            "b"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("other/src/.hidden")).unwrap(),
+            "hidden"
+        );
+
+        let same_folder =
+            copy_entry_impl(&root, &format!("{root}/src"), &root, &root).unwrap();
+        assert_eq!(same_folder.name, "src copy");
+        assert_eq!(same_folder.relative_path, "src copy");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src copy/nested/b.txt")).unwrap(),
+            "b"
+        );
+
+        let dotted =
+            copy_entry_impl(&root, &format!("{root}/v1.0"), &root, &root).unwrap();
+        assert_eq!(dotted.name, "v1.0 copy");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("v1.0 copy/inner.txt")).unwrap(),
+            "inner"
+        );
+    }
+
+    #[test]
+    fn copies_across_two_projects() {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        write(source.path(), "doc.txt", b"cross");
+        fs::create_dir(dest.path().join("inbox")).unwrap();
+        let source_root = root_str(&source);
+        let dest_root = root_str(&dest);
+
+        let copied = copy_entry_impl(
+            &source_root,
+            &format!("{source_root}/doc.txt"),
+            &dest_root,
+            &format!("{dest_root}/inbox"),
+        )
+        .unwrap();
+        assert_eq!(copied.name, "doc.txt");
+        assert_eq!(copied.relative_path, "inbox/doc.txt");
+        assert_eq!(fs::read_to_string(dest.path().join("inbox/doc.txt")).unwrap(), "cross");
+    }
+
+    #[test]
+    fn rejects_copying_project_root_into_itself_or_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        let root = root_str(&dir);
+
+        let root_err = copy_entry_impl(&root, &root, &root, &root).unwrap_err();
+        assert_eq!(root_err, "Cannot copy the project root");
+
+        let self_err =
+            copy_entry_impl(&root, &format!("{root}/src"), &root, &format!("{root}/src"))
+                .unwrap_err();
+        assert_eq!(self_err, "Cannot copy a folder into itself");
+
+        let descendant_err = copy_entry_impl(
+            &root,
+            &format!("{root}/src"),
+            &root,
+            &format!("{root}/src/nested"),
+        )
+        .unwrap_err();
+        assert_eq!(descendant_err, "Cannot copy a folder into itself");
+    }
+
+    #[test]
+    fn rejects_traversal_and_outside_copy_paths() {
+        let outer = tempfile::tempdir().unwrap();
+        let root_dir = outer.path().join("project");
+        fs::create_dir(&root_dir).unwrap();
+        write(&root_dir, "ok.txt", b"ok");
+        write(outer.path(), "secret.txt", b"secret");
+        let root = root_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let secret = outer.path().join("secret.txt");
+
+        assert!(copy_entry_impl(&root, &secret.to_string_lossy(), &root, &root).is_err());
+        assert!(copy_entry_impl(&root, &format!("{root}/../secret.txt"), &root, &root).is_err());
+        assert!(copy_entry_impl(
+            &root,
+            &format!("{root}/ok.txt"),
+            &root,
+            &outer.path().to_string_lossy()
+        )
+        .is_err());
+        assert!(copy_entry_impl(&root, &format!("{root}/ok.txt"), &root, "../").is_err());
+
+        let not_dir = copy_entry_impl(
+            &root,
+            &format!("{root}/ok.txt"),
+            &root,
+            &format!("{root}/ok.txt"),
+        )
+        .unwrap_err();
+        assert_eq!(not_dir, "Destination is not a directory");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+        assert!(!root_dir.join("ok copy.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_recreates_symlinks_instead_of_following_them() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/target.txt", b"inside");
+        write(outer.path(), "secret.txt", b"secret");
+        fs::create_dir(dir.path().join("src/nested")).unwrap();
+        symlink("target.txt", dir.path().join("src/link.txt")).unwrap();
+        symlink(
+            outer.path().join("secret.txt"),
+            dir.path().join("src/nested/outside-link.txt"),
+        )
+        .unwrap();
+        let root = root_str(&dir);
+
+        let copied =
+            copy_entry_impl(&root, &format!("{root}/src"), &root, &root).unwrap();
+        assert_eq!(copied.name, "src copy");
+        let copied_dir = Path::new(&copied.path);
+
+        let internal_link = copied_dir.join("link.txt");
+        assert!(fs::symlink_metadata(&internal_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&internal_link).unwrap(), PathBuf::from("target.txt"));
+        assert_eq!(fs::read_to_string(&internal_link).unwrap(), "inside");
+
+        let outside_link = copied_dir.join("nested/outside-link.txt");
+        assert!(fs::symlink_metadata(&outside_link).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&outside_link).unwrap(),
+            outer.path().join("secret.txt")
+        );
+    }
+
+    #[test]
+    fn imports_multiple_external_files_and_a_folder() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("inbox")).unwrap();
+        let external = tempfile::tempdir().unwrap();
+        write(external.path(), "a.txt", b"a");
+        write(external.path(), "b.txt", b"b");
+        write(external.path(), "folder/nested/c.txt", b"c");
+        write(external.path(), "folder/.hidden", b"h");
+        let root = root_str(&project);
+        let ext = external.path().canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let sources = vec![
+            format!("{ext}/a.txt"),
+            String::new(),
+            format!("{ext}/b.txt"),
+            format!("{ext}/folder"),
+        ];
+        let imported = import_entries_impl(&sources, &root, &format!("{root}/inbox")).unwrap();
+        let names: Vec<_> = imported.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "folder"]);
+        assert_eq!(imported[0].relative_path, "inbox/a.txt");
+        assert_eq!(imported[1].relative_path, "inbox/b.txt");
+        assert_eq!(imported[2].relative_path, "inbox/folder");
+        assert!(imported[2].is_dir);
+        assert_eq!(fs::read_to_string(project.path().join("inbox/a.txt")).unwrap(), "a");
+        assert_eq!(
+            fs::read_to_string(project.path().join("inbox/folder/nested/c.txt")).unwrap(),
+            "c"
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("inbox/folder/.hidden")).unwrap(),
+            "h"
+        );
+    }
+
+    #[test]
+    fn import_auto_renames_matching_destination_names() {
+        let project = tempfile::tempdir().unwrap();
+        write(project.path(), "note.txt", b"local");
+        write(project.path(), "src/old.txt", b"old");
+        let external = tempfile::tempdir().unwrap();
+        write(external.path(), "note.txt", b"external");
+        write(external.path(), "src/new.txt", b"new");
+        let root = root_str(&project);
+        let ext = external.path().canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let imported = import_entries_impl(
+            &[format!("{ext}/note.txt"), format!("{ext}/src")],
+            &root,
+            &root,
+        )
+        .unwrap();
+        let names: Vec<_> = imported.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["note copy.txt", "src copy"]);
+        assert_eq!(fs::read_to_string(project.path().join("note copy.txt")).unwrap(), "external");
+        assert_eq!(
+            fs::read_to_string(project.path().join("src copy/new.txt")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn import_rejects_folder_into_itself_or_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        let root = root_str(&dir);
+        let sources = vec![format!("{root}/src")];
+
+        let self_err =
+            import_entries_impl(&sources, &root, &format!("{root}/src")).unwrap_err();
+        assert_eq!(self_err, "Cannot copy a folder into itself");
+
+        let descendant_err =
+            import_entries_impl(&sources, &root, &format!("{root}/src/nested")).unwrap_err();
+        assert_eq!(descendant_err, "Cannot copy a folder into itself");
+    }
+
+    #[test]
+    fn import_rejects_invalid_destination_directory() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        fs::create_dir_all(project.join("ok")).unwrap();
+        write(&project, "file.txt", b"file");
+        let external = tempfile::tempdir().unwrap();
+        write(external.path(), "item.txt", b"item");
+        let root = project.canonicalize().unwrap().to_string_lossy().into_owned();
+        let source = vec![external
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("item.txt")
+            .to_string_lossy()
+            .into_owned()];
+
+        let not_dir =
+            import_entries_impl(&source, &root, &format!("{root}/file.txt")).unwrap_err();
+        assert_eq!(not_dir, "Destination is not a directory");
+
+        assert!(import_entries_impl(&source, &root, "../").is_err());
+        assert!(import_entries_impl(&source, &root, &outer.path().to_string_lossy()).is_err());
+        assert!(import_entries_impl(
+            &source,
+            &outer.path().join("missing").to_string_lossy(),
+            "anywhere"
+        )
+        .is_err());
+        assert!(import_entries_impl(&source, &root, &format!("{root}/missing")).is_err());
+    }
+
+    #[test]
+    fn import_rejects_missing_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_str(&dir);
+        let missing = format!("{root}/does-not-exist.txt");
+        let err = import_entries_impl(&[missing], &root, &root).unwrap_err();
+        assert!(err.contains("Source path not found"));
+        assert!(import_entries_impl(&[], &root, &root).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_preserves_symlinks_without_following_targets() {
+        use std::os::unix::fs::symlink;
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        write(external.path(), "src/target.txt", b"inside");
+        fs::create_dir(external.path().join("src/nested")).unwrap();
+        write(outer.path(), "secret.txt", b"secret");
+        symlink("target.txt", external.path().join("src/link.txt")).unwrap();
+        symlink("nested", external.path().join("src/dir-link")).unwrap();
+        symlink(
+            outer.path().join("secret.txt"),
+            external.path().join("src/outside-link.txt"),
+        )
+        .unwrap();
+        let root = root_str(&project);
+        let ext = external.path().canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let imported =
+            import_entries_impl(&[format!("{ext}/src")], &root, &root).unwrap();
+        assert_eq!(imported.len(), 1);
+        let copied_dir = Path::new(&imported[0].path);
+
+        let link = copied_dir.join("link.txt");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("target.txt"));
+        assert_eq!(fs::read_to_string(&link).unwrap(), "inside");
+
+        let dir_link = copied_dir.join("dir-link");
+        assert!(fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&dir_link).unwrap(), PathBuf::from("nested"));
+
+        let outside_link = copied_dir.join("outside-link.txt");
+        assert!(fs::symlink_metadata(&outside_link).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&outside_link).unwrap(),
+            outer.path().join("secret.txt")
+        );
     }
 }

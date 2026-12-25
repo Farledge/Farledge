@@ -7,6 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   ChevronRight,
   ExternalLink,
@@ -22,11 +23,20 @@ import {
   X,
 } from 'lucide-react'
 import type { DirEntry } from '../../core/ipc/fs'
-import { createEntry, deleteEntry, listDir, renameEntry } from '../../core/ipc/fs'
+import {
+  copyEntry,
+  createEntry,
+  deleteEntry,
+  importEntries,
+  listDir,
+  readClipboardFiles,
+  renameEntry,
+  writeClipboardFiles,
+} from '../../core/ipc/fs'
 import { useCordis, useGit, useSettings, useTabs, useWorkspace } from '../../core/hooks/useCordis'
 import { confirmAction } from '../../core/dialog'
 import { explorerRowHeightFromUi } from '../../core/services/settings'
-import { dirname } from '../../lib/format'
+import { basename, dirname } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { isPathWithin } from '../../lib/path'
 import { CopyRefButton } from '../../components/CopyRefButton'
@@ -42,8 +52,16 @@ import {
   type DirState,
 } from './treeCache'
 import { buildTreeRows, type CreateTarget, type RenameTarget, type TreeRow } from './treeRows'
+import {
+  formatImportNotice,
+  isSameDropTarget,
+  physicalToCssPoint,
+  resolveDropTargetFromElement,
+  type DropTarget,
+} from './treeDropTarget'
 import { TreeContextMenu } from './TreeContextMenuPanel'
 import type {
+  ExplorerClipboardItem,
   TreeContextMenuActionId,
   TreeContextMenuState,
   TreeContextMenuTarget,
@@ -53,8 +71,23 @@ import { VirtualRows } from './VirtualRows'
 /** Last dotfile visibility the tree cache was loaded with (module-level so it survives unmount). */
 let lastAppliedShowHidden: boolean | null = null
 
+/** Copied tree item survives sidebar switches/unmounts for the life of the window. */
+let lastClipboard: ExplorerClipboardItem | null = null
+
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /mac/i.test(navigator.userAgent) || /mac/i.test(navigator.platform ?? '')
+}
+
+function clipboardModifierPressed(event: ReactKeyboardEvent<HTMLElement>): boolean {
+  const isMac = isMacPlatform()
+  const mod = isMac ? event.metaKey : event.ctrlKey
+  const other = isMac ? event.ctrlKey : event.metaKey
+  return mod && !other && !event.shiftKey && !event.altKey
 }
 
 function isInputRow(row: TreeRow): boolean {
@@ -184,14 +217,31 @@ export function ExplorerView() {
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<TreeContextMenuState | null>(null)
+  const [clipboard, setClipboard] = useState<ExplorerClipboardItem | null>(lastClipboard)
+  const [systemHasFiles, setSystemHasFiles] = useState(false)
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null)
 
   const activeRootRef = useRef<string | null>(activeRoot)
   const showHiddenRef = useRef(showHidden)
+  const contextMenuRef = useRef<TreeContextMenuState | null>(null)
+  const menuTokenRef = useRef(0)
+  const dropTargetRef = useRef<DropTarget | null>(null)
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const importPathsRef = useRef<
+    (
+      sourcePaths: string[],
+      destProjectRoot: string,
+      destDir: string,
+      verb: 'Pasted' | 'Imported',
+    ) => Promise<void>
+  >(async () => undefined)
   // State rather than a ref: the rows inside need it once it is attached.
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 
   activeRootRef.current = activeRoot
   showHiddenRef.current = showHidden
+  contextMenuRef.current = contextMenu
+  dropTargetRef.current = dropTarget
 
   const loadDir = useCallback(
     async (projectRoot: string, dir: string) => {
@@ -237,6 +287,7 @@ export function ExplorerView() {
 
   const reloadDirTree = useCallback(
     (projectRoot: string, targetDir: string) => {
+      setActionError(null)
       const dir = isPathWithin(targetDir, projectRoot) ? targetDir : projectRoot
       const cache = ensureTreeCache(projectRoot)
       // Cached folders under this target are now out of date; collapsed ones
@@ -260,6 +311,22 @@ export function ExplorerView() {
     },
     [loadDir],
   )
+
+  const updateClipboard = useCallback((next: ExplorerClipboardItem | null) => {
+    lastClipboard = next
+    setClipboard(next)
+  }, [])
+
+  const closeContextMenu = useCallback(() => {
+    menuTokenRef.current += 1
+    setSystemHasFiles(false)
+    setContextMenu(null)
+  }, [])
+
+  const attachScroller = useCallback((node: HTMLDivElement | null) => {
+    scrollerRef.current = node
+    setScroller(node)
+  }, [])
 
   // Ensure every open project has a tree cache and initial root load when expanded.
   useEffect(() => {
@@ -300,16 +367,63 @@ export function ExplorerView() {
     const offClose = ctx.workspace.onProjectClose((closedRoot) => {
       setCreating((current) => (current?.projectRoot === closedRoot ? null : current))
       setRenaming((current) => (current?.projectRoot === closedRoot ? null : current))
-      setContextMenu((current) =>
-        current?.target.projectRoot === closedRoot ? null : current,
-      )
+      if (contextMenuRef.current?.target.projectRoot === closedRoot) closeContextMenu()
+      if (lastClipboard?.projectRoot === closedRoot) updateClipboard(null)
       bump()
     })
 
     return () => {
       offClose()
     }
-  }, [ctx, bump])
+  }, [ctx, bump, updateClipboard, closeContextMenu])
+
+  useEffect(() => {
+    let cancelled = false
+    let unlisten: (() => void) | undefined
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload
+        if (payload.type === 'leave') {
+          dropTargetRef.current = null
+          setDropTarget(null)
+          return
+        }
+        const point = physicalToCssPoint(payload.position, window.devicePixelRatio || 1)
+        const target = resolveDropTargetFromElement(
+          document.elementFromPoint(point.x, point.y),
+          scrollerRef.current,
+          activeRootRef.current,
+        )
+        if (payload.type === 'enter' || payload.type === 'over') {
+          if (!isSameDropTarget(dropTargetRef.current, target)) {
+            dropTargetRef.current = target
+            setDropTarget(target)
+          }
+          return
+        }
+        const dropTargetNow = target ?? dropTargetRef.current
+        dropTargetRef.current = null
+        setDropTarget(null)
+        if (!dropTargetNow || payload.paths.length === 0) return
+        void importPathsRef.current(
+          payload.paths,
+          dropTargetNow.projectRoot,
+          dropTargetNow.dir,
+          'Imported',
+        )
+      })
+      .then((stop) => {
+        if (cancelled) stop()
+        else unlisten = stop
+      })
+      .catch((error) => {
+        console.warn('[farledge] failed to listen for drag and drop', error)
+      })
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
 
   if (openProjects.length === 0) {
     return (
@@ -407,13 +521,102 @@ export function ExplorerView() {
   ) => {
     event.preventDefault()
     event.stopPropagation()
+    menuTokenRef.current += 1
+    const token = menuTokenRef.current
+    setSystemHasFiles(false)
     setContextMenu({ target, x: event.clientX, y: event.clientY })
+    void readClipboardFiles()
+      .then((paths) => {
+        if (menuTokenRef.current === token && paths.length > 0) setSystemHasFiles(true)
+      })
+      .catch(() => undefined)
+  }
+
+  const handleCopy = (
+    projectRoot: string,
+    entry: Pick<DirEntry, 'path' | 'name' | 'isDir'>,
+  ) => {
+    updateClipboard({
+      projectRoot,
+      path: entry.path,
+      name: entry.name,
+      isDir: entry.isDir,
+    })
+    void writeClipboardFiles(projectRoot, [entry.path]).catch((err) => {
+      console.warn('[farledge] failed to write system clipboard', err)
+    })
+    ctx.tabs.showNotice(`Copied "${entry.name}"`)
+  }
+
+  const importPaths = async (
+    sourcePaths: string[],
+    destProjectRoot: string,
+    destDir: string,
+    verb: 'Pasted' | 'Imported',
+  ) => {
+    if (sourcePaths.length === 0) return
+    try {
+      const entries = await importEntries(sourcePaths, destProjectRoot, destDir)
+      if (entries.length > 0) {
+        setActionError(null)
+        activateProject(destProjectRoot)
+        ensureExpanded(destProjectRoot, destProjectRoot)
+        ensureExpanded(destProjectRoot, destDir)
+        ctx.tabs.showNotice(formatImportNotice(verb, entries))
+      }
+    } catch (reason) {
+      setActionError(errorText(reason))
+    } finally {
+      void loadDir(destProjectRoot, destDir)
+    }
+  }
+  importPathsRef.current = importPaths
+
+  const handlePaste = async (destProjectRoot: string, destDir: string) => {
+    const externalPaths = await readClipboardFiles().catch(() => [])
+    if (externalPaths.length > 0) {
+      await importPaths(externalPaths, destProjectRoot, destDir, 'Pasted')
+      return
+    }
+    if (!clipboard) return
+    try {
+      const entry = await copyEntry(
+        clipboard.projectRoot,
+        clipboard.path,
+        destProjectRoot,
+        destDir,
+      )
+      setActionError(null)
+      activateProject(destProjectRoot)
+      ensureExpanded(destProjectRoot, destProjectRoot)
+      ensureExpanded(destProjectRoot, destDir)
+      void loadDir(destProjectRoot, destDir)
+      ctx.tabs.showNotice(`Pasted "${entry.name}"`)
+    } catch (reason) {
+      setActionError(errorText(reason))
+    }
   }
 
   const handleContextMenuAction = (
     actionId: TreeContextMenuActionId,
     target: TreeContextMenuTarget,
   ) => {
+    if (actionId === 'copy') {
+      if (target.kind === 'file') handleCopy(target.projectRoot, target.entry)
+      else if (target.kind === 'dir') {
+        handleCopy(target.projectRoot, {
+          path: target.dir,
+          name: basename(target.dir),
+          isDir: true,
+        })
+      }
+      return
+    }
+    if (actionId === 'paste') {
+      const destDir = target.kind === 'file' ? dirname(target.entry.path) : target.dir
+      void handlePaste(target.projectRoot, destDir)
+      return
+    }
     if (actionId === 'new-file') {
       if (target.kind !== 'file') startCreate(target.projectRoot, false, target.dir)
       return
@@ -593,11 +796,17 @@ export function ExplorerView() {
         ? tabs.tabs.find((tab) => tab.kind === 'file' && tab.path === entry.path)
         : undefined
     const badge = isProjectActive && !entry.isDir ? git.badges.get(entry.relativePath) : undefined
+    const isDropTarget =
+      entry.isDir &&
+      dropTarget?.projectRoot === projectRoot &&
+      dropTarget.dir === entry.path
 
     return (
       <div
         role="button"
         tabIndex={0}
+        data-drop-project={projectRoot}
+        data-drop-dir={entry.isDir ? entry.path : dirname(entry.path)}
         title={badge ? `${entry.relativePath} · ${badge.label}` : entry.relativePath}
         onClick={() => (entry.isDir ? toggleDir(projectRoot, entry) : openFile(projectRoot, entry))}
         onContextMenu={(event) =>
@@ -613,13 +822,25 @@ export function ExplorerView() {
             event.preventDefault()
             if (entry.isDir) toggleDir(projectRoot, entry)
             else openFile(projectRoot, entry)
+            return
+          }
+          if (event.target !== event.currentTarget || !clipboardModifierPressed(event)) return
+          const key = event.key.toLowerCase()
+          if (key === 'c') {
+            event.preventDefault()
+            event.stopPropagation()
+            handleCopy(projectRoot, entry)
+          } else if (key === 'v') {
+            event.preventDefault()
+            event.stopPropagation()
+            void handlePaste(projectRoot, entry.isDir ? entry.path : dirname(entry.path))
           }
         }}
         className={`group mx-1.5 flex h-full cursor-default items-center gap-1 rounded-md pr-1 text-[calc(12.5px*var(--ui-scale,1))] outline-none transition-colors ${
           isActiveFile
             ? 'bg-accent-soft text-text'
             : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
-        }`}
+        } ${isDropTarget ? 'ring-1 ring-inset ring-accent bg-accent-soft/60' : ''}`}
         style={{ paddingLeft: 8 + depth * 12 }}
       >
         <span className="flex h-4 w-4 shrink-0 items-center justify-center">
@@ -839,7 +1060,7 @@ export function ExplorerView() {
         </div>
       )}
 
-      <div ref={setScroller} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1">
+      <div ref={attachScroller} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-1">
         {openProjects.map((project, index) => {
           const cache = ensureTreeCache(project.root)
           const isActive = project.root === activeRoot
@@ -847,10 +1068,14 @@ export function ExplorerView() {
           const dirty = tabs.dirtyCounts.get(project.root) ?? 0
           const gitChanges = git.changeCounts.get(project.root) ?? 0
           const FolderIcon = isExpanded ? FolderOpen : Folder
+          const isProjectDropTarget =
+            dropTarget?.projectRoot === project.root && dropTarget.dir === project.root
 
           return (
             <section
               key={project.root}
+              data-drop-project={project.root}
+              data-drop-dir={project.root}
               className={index > 0 ? 'mt-1 border-t border-border/70 pt-1' : ''}
             >
               <div
@@ -871,12 +1096,25 @@ export function ExplorerView() {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault()
                     handleProjectHeaderClick(project.root)
+                    return
                   }
+                  if (
+                    event.target !== event.currentTarget ||
+                    !clipboardModifierPressed(event) ||
+                    event.key.toLowerCase() !== 'v'
+                  ) {
+                    return
+                  }
+                  event.preventDefault()
+                  event.stopPropagation()
+                  void handlePaste(project.root, project.root)
                 }}
                 className={`group relative mx-1 flex h-[28px] cursor-default items-center gap-1 rounded-md pr-1 pl-1.5 text-[calc(12px*var(--ui-scale,1))] outline-none transition-colors ${
                   isActive
                     ? 'bg-white/[0.045] text-text'
                     : 'text-muted hover:bg-hover hover:text-text focus-visible:bg-hover'
+                } ${
+                  isProjectDropTarget ? 'ring-1 ring-inset ring-accent bg-accent-soft/60' : ''
                 }`}
               >
                 {isActive && (
@@ -977,9 +1215,10 @@ export function ExplorerView() {
           target={contextMenu.target}
           x={contextMenu.x}
           y={contextMenu.y}
+          canPaste={Boolean(clipboard) || systemHasFiles}
           scroller={scroller}
           onAction={handleContextMenuAction}
-          onClose={() => setContextMenu(null)}
+          onClose={closeContextMenu}
         />
       )}
     </div>
