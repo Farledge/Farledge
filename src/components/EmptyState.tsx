@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react'
-import { AppWindow, ExternalLink, FolderOpen, Settings, X } from 'lucide-react'
+import { AppWindow, FolderOpen, Settings } from 'lucide-react'
 import { FarledgeMark } from './FarledgeMark'
+import {
+  RecentProjectsSection,
+  WorkspaceNotice,
+  WorkspacesSection,
+} from './WorkspaceLists'
 import { useCordis, useWorkspace } from '../core/hooks/useCordis'
-import { formatRelativeTime, shortcutLabel } from '../lib/format'
+import type { RecentProject, SavedWorkspace } from '../core/services/workspace'
+import { shortcutLabel } from '../lib/format'
 
 export function EmptyState() {
   const ctx = useCordis()
@@ -10,9 +16,10 @@ export function EmptyState() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  // Another window may have updated recent projects while we were hidden.
+  // Another window may have updated recent projects or workspaces while we were hidden.
   useEffect(() => {
     ctx.workspace.refreshRecent()
+    void ctx.workspace.refreshWorkspaces()
   }, [ctx])
 
   const openFolder = async () => {
@@ -34,13 +41,24 @@ export function EmptyState() {
     }
   }
 
-  const openRecent = async (root: string) => {
+  const openSavedWorkspace = async (saved: SavedWorkspace): Promise<void> => {
     setError(null)
-    try {
-      await ctx.workspace.openProject(root)
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
-    }
+    await ctx.workspace.openWorkspace(saved.id)
+  }
+
+  const openSavedWorkspaceInNewWindow = async (saved: SavedWorkspace): Promise<void> => {
+    setError(null)
+    await ctx.workspace.openWorkspaceInNewWindow(saved.id)
+  }
+
+  const openRecent = async (project: RecentProject): Promise<void> => {
+    setError(null)
+    await ctx.workspace.openProject(project.root)
+  }
+
+  const openRecentInNewWindow = async (project: RecentProject): Promise<void> => {
+    setError(null)
+    await ctx.workspace.openInNewWindow(project.root)
   }
 
   return (
@@ -100,72 +118,27 @@ export function EmptyState() {
           </p>
         )}
 
-        {workspace.recent.length > 0 && (
-          <div className="mt-9 w-full">
-            <div className="mb-2 flex items-center justify-between px-1">
-              <span className="text-[calc(10.5px*var(--ui-scale,1))] font-semibold tracking-[0.12em] text-faint uppercase">
-                Recent projects
-              </span>
-              <span className="text-[calc(10.5px*var(--ui-scale,1))] text-faint/80">
-                {workspace.recent.length} {workspace.recent.length === 1 ? 'folder' : 'folders'}
-              </span>
-            </div>
-            <div className="overflow-hidden rounded-xl border border-border bg-panel/70 backdrop-blur-sm">
-              {workspace.recent.map((project, index) => (
-                <div
-                  key={project.root}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void openRecent(project.root)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      void openRecent(project.root)
-                    }
-                  }}
-                  className={`group flex cursor-default items-center gap-3 px-3.5 py-2.5 outline-none transition-colors hover:bg-hover focus-visible:bg-hover ${
-                    index > 0 ? 'border-t border-border/70' : ''
-                  }`}
-                >
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.045] text-sky-300/85">
-                    <FolderOpen size={15} strokeWidth={1.8} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[calc(12.5px*var(--ui-scale,1))] font-medium text-text">{project.name}</div>
-                    <div className="truncate font-mono text-[calc(10.5px*var(--ui-scale,1))] text-faint" title={project.root}>
-                      {project.root}
-                    </div>
-                  </div>
-                  <span className="shrink-0 text-[calc(10.5px*var(--ui-scale,1))] text-faint">
-                    {formatRelativeTime(project.lastOpenedAt)}
-                  </span>
-                  <button
-                    type="button"
-                    title={`Open "${project.name}" in a new window`}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      void openNewWindow(project.root)
-                    }}
-                    className="icon-button h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                  >
-                    <ExternalLink size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    title={`Remove "${project.name}" from recent projects`}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      ctx.workspace.removeRecent(project.root)
-                    }}
-                    className="icon-button h-6 w-6 opacity-0 group-hover:opacity-100 hover:bg-danger/15 hover:text-danger focus-visible:opacity-100"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <WorkspaceNotice
+          notice={workspace.workspaceNotice}
+          onDismiss={() => ctx.workspace.clearWorkspaceNotice()}
+          className="mt-4 w-full"
+        />
+
+        <WorkspacesSection
+          className="mt-9 w-full"
+          workspaces={workspace.workspaces}
+          onOpen={openSavedWorkspace}
+          onOpenInNewWindow={openSavedWorkspaceInNewWindow}
+          onError={setError}
+        />
+
+        <RecentProjectsSection
+          className="mt-9 w-full"
+          recent={workspace.recent}
+          onOpen={openRecent}
+          onOpenInNewWindow={openRecentInNewWindow}
+          onError={setError}
+        />
       </div>
 
       <p className="mt-10 shrink-0 text-[calc(10.5px*var(--ui-scale,1))] tracking-wide text-faint/70">

@@ -13,7 +13,7 @@ import { SettingsService } from './core/services/settings'
 import { AnnotationService } from './core/services/annotations'
 import { registerCoreCommands } from './core/registerCommands'
 import { installControlBridge } from './core/controlBridge'
-import { isMainWindow } from './core/ipc/window'
+import { sessionBootstrap, sessionTakeWindowRestore } from './core/ipc/session'
 import { CordisProvider } from './core/hooks/useCordis'
 import { explorerPlugin } from './plugins/explorer'
 import { gitPlugin } from './plugins/git'
@@ -64,18 +64,51 @@ async function bootstrap(): Promise<void> {
   // Local CLI control plane: listens for commands forwarded by Rust.
   const stopControlBridge = await installControlBridge(ctx)
 
-  // Multi-window: a new window may be seeded with ?project=<encoded path>.
-  const initialProject = new URLSearchParams(window.location.search).get('project')
+  // Multi-window: URL params decide what this window restores or seeds.
+  const params = new URLSearchParams(window.location.search)
+  const initialProject = params.get('project')
+  const restoreToken = params.get('restore')
+  const workspaceId = params.get('workspace')
+
   if (initialProject) {
     try {
       await ctx.workspace.openProject(initialProject)
     } catch (error) {
       console.error('[farledge] failed to open project from URL', error)
     }
-  } else if (isMainWindow()) {
-    await ctx.workspace.restoreSession()
+    ctx.workspace.enableSessionPersistence()
+  } else if (restoreToken) {
+    try {
+      const session = await sessionTakeWindowRestore(restoreToken)
+      if (session) await ctx.workspace.restoreWindowSession(session)
+    } catch (error) {
+      console.error('[farledge] failed to restore window session', error)
+    }
+    ctx.workspace.enableSessionPersistence()
+  } else if (workspaceId) {
+    try {
+      await ctx.workspace.openWorkspace(workspaceId)
+    } catch (error) {
+      console.error('[farledge] failed to open workspace from URL', error)
+    }
+    ctx.workspace.enableSessionPersistence()
+  } else if (params.get('window') === 'new') {
+    // Explicitly requested blank window.
+    ctx.workspace.enableSessionPersistence()
+  } else {
+    try {
+      const result = await sessionBootstrap()
+      if (result.session) {
+        await ctx.workspace.restoreWindowSession(result.session)
+      } else if (result.needsLegacyMigration) {
+        await ctx.workspace.migrateLegacySession()
+      }
+    } catch (error) {
+      console.error('[farledge] failed to bootstrap window session', error)
+    }
     ctx.workspace.enableSessionPersistence()
   }
+  void ctx.workspace.refreshWorkspaces()
 
   const container = document.getElementById('root')
   if (!container) throw new Error('Root element #root not found')

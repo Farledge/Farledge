@@ -13,6 +13,19 @@ import {
 import { basename, stripTrailingSep } from '../../lib/path'
 import { SnapshotNotifier } from '../store'
 import { resolveActiveIgnorePatterns, type WatcherSettings } from './settings'
+import {
+  listenWorkspacesChanged,
+  sessionGetWorkspace,
+  sessionListWorkspaces,
+  sessionOpenWorkspaceInNewWindow,
+  sessionRemoveWorkspace,
+  sessionRenameWorkspace,
+  sessionUpdateWindow,
+  type SavedWorkspace,
+  type WindowSession,
+} from '../ipc/session'
+
+export type { SavedWorkspace } from '../ipc/session'
 
 export interface RecentProject {
   root: string
@@ -31,6 +44,9 @@ export interface WorkspaceSnapshot {
   activeRoot: string | null
   recent: RecentProject[]
   watcherErrors: Record<string, string>
+  workspaces: SavedWorkspace[]
+  workspaceNotice: string | null
+  switcherOpen: boolean
 }
 
 const RECENT_KEY = 'farledge.recentProjects.v1'
@@ -87,6 +103,13 @@ export function persistSession(session: WorkspaceSession): void {
 
 function displayName(root: string): string {
   return basename(root) || stripTrailingSep(root) || root
+}
+
+function missingFoldersNotice(workspaceName: string, total: number, missingCount: number): string {
+  if (missingCount >= total) {
+    return `None of the folders in "${workspaceName}" could be opened. They may have been moved or deleted.`
+  }
+  return `${missingCount} of ${total} folders in "${workspaceName}" could not be opened. They may have been moved or deleted.`
 }
 
 function loadRecent(): RecentProject[] {
@@ -245,6 +268,10 @@ export class WorkspaceService extends Service {
   private watcherIgnoreKey: string | null = null
   private watcherIgnoreSync: Promise<void> = Promise.resolve()
   private persistSessionEnabled = false
+  private lastPersistedKey: string | null = null
+  private workspaces: SavedWorkspace[] = []
+  private workspaceNotice: string | null = null
+  private switcherOpen = false
 
   private readonly notifier = new SnapshotNotifier('workspace')
   private readonly activeListeners = new Set<(root: string | null) => void>()
@@ -256,7 +283,15 @@ export class WorkspaceService extends Service {
     super(ctx, 'workspace')
     this.host = ctx
     this.recent = loadRecent()
-    this.snapshot = { openProjects: [], activeRoot: null, recent: this.recent, watcherErrors: {} }
+    this.snapshot = {
+      openProjects: [],
+      activeRoot: null,
+      recent: this.recent,
+      watcherErrors: {},
+      workspaces: [],
+      workspaceNotice: null,
+      switcherOpen: false,
+    }
 
     this.host.effect(
       () => () => {
@@ -282,6 +317,28 @@ export class WorkspaceService extends Service {
       window.addEventListener('storage', onStorage)
       return () => window.removeEventListener('storage', onStorage)
     }, 'workspace:recent-storage-sync')
+
+    // Saved workspaces live in the Rust session store; stay live with other
+    // windows (e.g. the startup EmptyState updates as soon as a window opens
+    // or closes a multi-project workspace).
+    this.host.effect(() => {
+      let disposed = false
+      let unlisten: (() => void) | undefined
+      void listenWorkspacesChanged(() => {
+        void this.refreshWorkspaces()
+      })
+        .then((off) => {
+          if (disposed) off()
+          else unlisten = off
+        })
+        .catch((error) => {
+          console.error('[farledge] failed to subscribe to workspace changes', error)
+        })
+      return () => {
+        disposed = true
+        unlisten?.()
+      }
+    }, 'workspace:workspaces-sync')
 
     // Keep the Rust watcher's ignore matcher in sync with settings, including
     // changes arriving from another window through SettingsService.
@@ -331,6 +388,9 @@ export class WorkspaceService extends Service {
       activeRoot: this.activeRoot,
       recent: this.recent,
       watcherErrors: this.watcherErrors,
+      workspaces: this.workspaces,
+      workspaceNotice: this.workspaceNotice,
+      switcherOpen: this.switcherOpen,
     }
     this.notifier.emit()
   }
@@ -413,59 +473,269 @@ export class WorkspaceService extends Service {
     this.saveSession()
   }
 
-  /** Opt in to persisting the open-project session (main window only). */
+  /** Opt in to persisting this window's open-project session. */
   enableSessionPersistence(): void {
+    if (this.persistSessionEnabled) return
     this.persistSessionEnabled = true
+    if (this.openProjects.length > 0) this.pushSession()
+  }
+
+  private pushSession(): void {
+    const roots = this.openProjects.map((project) => project.root)
+    const activeRoot = this.activeRoot
+    const key = JSON.stringify([roots, activeRoot])
+    if (key === this.lastPersistedKey) return
+    this.lastPersistedKey = key
+    void sessionUpdateWindow(roots, activeRoot).catch((error) => {
+      this.lastPersistedKey = null
+      console.error('[farledge] failed to persist window session', error)
+    })
   }
 
   private saveSession(): void {
     if (!this.persistSessionEnabled) return
-    persistSession({
-      roots: this.openProjects.map((project) => project.root),
-      activeRoot: this.activeRoot,
-    })
+    this.pushSession()
+  }
+
+  private async activateRoot(preferred: string): Promise<void> {
+    let match = this.openProjects.find((project) => project.root === preferred)
+    if (!match) {
+      try {
+        const canonicalActive = await canonicalizeRoot(preferred)
+        match = this.openProjects.find((project) => project.root === canonicalActive)
+      } catch {
+        // The saved active root is no longer accessible; keep the last opened project active.
+      }
+    }
+    if (match) this.switchProject(match.root)
   }
 
   /**
-   * Restore the last saved session. Inaccessible roots are skipped so deleted
-   * or moved folders never enter the open project list.
+   * Open a batch of roots with intermediate persistence suppressed, then
+   * activate the saved root if one of its canonical projects is available.
    */
-  async restoreSession(): Promise<number> {
-    const session = loadSession()
-    if (session.roots.length === 0) return 0
+  private async openRootsBatch(
+    roots: string[],
+    activeRoot: string | null,
+  ): Promise<{ opened: number; missing: string[] }> {
     const wasEnabled = this.persistSessionEnabled
     this.persistSessionEnabled = false
+    let opened = 0
+    const missing: string[] = []
     try {
-      for (const root of session.roots) {
+      for (const root of roots) {
+        if (!root) continue
         let canonical: string
         try {
           canonical = await canonicalizeRoot(root)
         } catch {
+          missing.push(root)
           continue
         }
         try {
           await this.openProject(canonical)
+          opened += 1
         } catch (error) {
           console.error('[farledge] failed to restore project', root, error)
+          missing.push(root)
         }
       }
-      if (session.activeRoot) {
-        let match = this.openProjects.find((project) => project.root === session.activeRoot)
-        if (!match) {
-          try {
-            const canonicalActive = await canonicalizeRoot(session.activeRoot)
-            match = this.openProjects.find((project) => project.root === canonicalActive)
-          } catch {
-            // The saved active root is no longer accessible; keep the last opened project active.
-          }
-        }
-        if (match) this.switchProject(match.root)
-      }
+      if (activeRoot) await this.activateRoot(activeRoot)
     } finally {
       this.persistSessionEnabled = wasEnabled
     }
+    return { opened, missing }
+  }
+
+  /**
+   * Restore the legacy localStorage session. Inaccessible roots are skipped so
+   * deleted or moved folders never enter the open project list.
+   */
+  async restoreSession(): Promise<number> {
+    const session = loadSession()
+    if (session.roots.length === 0) return 0
+    await this.openRootsBatch(session.roots, session.activeRoot)
     this.saveSession()
     return this.openProjects.length
+  }
+
+  /** Restore a window session supplied by the Rust session store. */
+  async restoreWindowSession(session: WindowSession): Promise<number> {
+    const { opened } = await this.openRootsBatch(session.roots, session.activeRoot)
+    this.pushSession()
+    return opened
+  }
+
+  /** Migrate the legacy localStorage session once into the Rust session store. */
+  async migrateLegacySession(): Promise<number> {
+    const session = loadSession()
+    if (session.roots.length === 0) return 0
+    const { opened } = await this.openRootsBatch(session.roots, session.activeRoot)
+    this.saveSession()
+    return opened
+  }
+
+  // ---- saved multi-project workspaces -------------------------------------
+
+  private applyWorkspaces(next: SavedWorkspace[]): void {
+    if (JSON.stringify(next) === JSON.stringify(this.workspaces)) return
+    this.workspaces = next
+    this.commit()
+  }
+
+  async refreshWorkspaces(): Promise<void> {
+    try {
+      this.applyWorkspaces(await sessionListWorkspaces())
+    } catch (error) {
+      console.error('[farledge] failed to load workspaces', error)
+    }
+  }
+
+  /**
+   * Open every accessible folder of a saved workspace in this window. Missing
+   * folders produce a notice; the saved workspace itself is never deleted.
+   */
+  async openWorkspace(id: string): Promise<number> {
+    let workspace: SavedWorkspace | null = null
+    try {
+      workspace = await sessionGetWorkspace(id)
+    } catch (error) {
+      console.error('[farledge] failed to load workspace', error)
+    }
+    if (!workspace) {
+      this.workspaceNotice = 'That workspace could not be found.'
+      this.commit()
+      return 0
+    }
+
+    const { opened, missing } = await this.openRootsBatch(workspace.roots, workspace.activeRoot)
+    const total = workspace.roots.length
+    this.workspaceNotice =
+      missing.length > 0 ? missingFoldersNotice(workspace.name, total, missing.length) : null
+    this.commit()
+    this.pushSession()
+    return opened
+  }
+
+  /**
+   * Switch this window to a saved workspace: canonicalize all target roots
+   * before closing anything, keep shared projects open, close non-target
+   * projects, open the remaining targets, and persist the final state once.
+   */
+  async switchToWorkspace(id: string): Promise<number> {
+    let workspace: SavedWorkspace | null = null
+    try {
+      workspace = await sessionGetWorkspace(id)
+    } catch (error) {
+      console.error('[farledge] failed to load workspace', error)
+    }
+    if (!workspace) {
+      this.workspaceNotice = 'That workspace could not be found.'
+      this.commit()
+      return 0
+    }
+
+    const accessible: string[] = []
+    const missing: string[] = []
+    const seen = new Set<string>()
+    for (const root of workspace.roots) {
+      if (!root) continue
+      try {
+        const canonical = await canonicalizeRoot(root)
+        if (seen.has(canonical)) continue
+        seen.add(canonical)
+        accessible.push(canonical)
+      } catch {
+        missing.push(root)
+      }
+    }
+
+    if (accessible.length === 0) {
+      this.workspaceNotice = `None of the folders in "${workspace.name}" could be opened. They may have been moved or deleted.`
+      this.commit()
+      return 0
+    }
+
+    const accessibleSet = new Set(accessible)
+    const wasEnabled = this.persistSessionEnabled
+    this.persistSessionEnabled = false
+    let opened = 0
+    try {
+      const toClose = this.openProjects
+        .map((project) => project.root)
+        .filter((root) => !accessibleSet.has(root))
+      for (const root of toClose) {
+        await this.closeProject(root)
+      }
+      for (const root of accessible) {
+        try {
+          await this.openProject(root)
+          opened += 1
+        } catch (error) {
+          console.error('[farledge] failed to open workspace project', root, error)
+        }
+      }
+      if (workspace.activeRoot) await this.activateRoot(workspace.activeRoot)
+    } finally {
+      this.persistSessionEnabled = wasEnabled
+    }
+
+    this.workspaceNotice =
+      missing.length > 0
+        ? missingFoldersNotice(workspace.name, workspace.roots.length, missing.length)
+        : null
+    this.commit()
+    this.pushSession()
+    return opened
+  }
+
+  // ---- workspaces switcher modal ------------------------------------------
+
+  openSwitcher(): void {
+    if (this.switcherOpen) return
+    this.switcherOpen = true
+    this.commit()
+  }
+
+  closeSwitcher(): void {
+    if (!this.switcherOpen) return
+    this.switcherOpen = false
+    this.commit()
+  }
+
+  toggleSwitcher(): void {
+    this.switcherOpen = !this.switcherOpen
+    this.commit()
+  }
+
+  async openWorkspaceInNewWindow(id: string): Promise<string> {
+    return sessionOpenWorkspaceInNewWindow(id)
+  }
+
+  async renameWorkspace(id: string, name: string): Promise<void> {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    try {
+      this.applyWorkspaces(await sessionRenameWorkspace(id, trimmed))
+    } catch (error) {
+      console.error('[farledge] failed to rename workspace', error)
+      void this.refreshWorkspaces()
+    }
+  }
+
+  async removeWorkspace(id: string): Promise<void> {
+    try {
+      this.applyWorkspaces(await sessionRemoveWorkspace(id))
+    } catch (error) {
+      console.error('[farledge] failed to remove workspace', error)
+      void this.refreshWorkspaces()
+    }
+  }
+
+  clearWorkspaceNotice(): void {
+    if (this.workspaceNotice === null) return
+    this.workspaceNotice = null
+    this.commit()
   }
 
   async closeProject(root?: string): Promise<void> {

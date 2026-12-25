@@ -28,6 +28,22 @@ export function registerCoreCommands(ctx: Context): void {
   })
 
   ctx.commands.register({
+    id: 'workspace.openSwitcher',
+    title: 'Workspaces…',
+    shortcut: 'Mod+Shift+W',
+    run: async () => {
+      const snapshot = ctx.workspace.getSnapshot()
+      if (!snapshot.activeRoot) {
+        ctx.workspace.closeSwitcher()
+        ctx.workspace.refreshRecent()
+        await ctx.workspace.refreshWorkspaces()
+        return
+      }
+      ctx.workspace.toggleSwitcher()
+    },
+  })
+
+  ctx.commands.register({
     id: 'workspace.closeProject',
     title: 'Close Project',
     run: async () => {

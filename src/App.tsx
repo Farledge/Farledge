@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { Folder, Plus } from 'lucide-react'
+import { Folder, Plus, X } from 'lucide-react'
 import { useCordis, useUiSlots, useWorkspace } from './core/hooks/useCordis'
 import { EmptyState } from './components/EmptyState'
 import { ActivityRail } from './components/ActivityRail'
@@ -8,6 +8,7 @@ import { ViewerHost } from './components/ViewerHost'
 import { BottomPanels } from './components/BottomPanels'
 import { StatusBar } from './components/StatusBar'
 import { SettingsModal } from './components/SettingsModal'
+import { WorkspaceSwitcherModal } from './components/WorkspaceSwitcherModal'
 import { AnnotationComposerModal } from './components/AnnotationComposerModal'
 import { basename, shortcutLabel } from './lib/format'
 import { setWindowTitle } from './core/ipc/window'
@@ -71,6 +72,7 @@ export function App() {
       <>
         <EmptyState />
         <SettingsModal />
+        <WorkspaceSwitcherModal />
         <AnnotationComposerModal />
       </>
     )
@@ -130,6 +132,7 @@ export function App() {
           activeId={activeSidebarId}
           sidebarOpen={sidebarOpen}
           onSelect={handleSelectView}
+          onOpenWorkspaces={() => void ctx.commands.execute('workspace.openSwitcher')}
           onOpenFolder={() => void ctx.commands.execute('workspace.openFolder')}
           onNewWindow={() => void ctx.commands.execute('workspace.newWindow')}
           onOpenSettings={() => void ctx.commands.execute('settings.open')}
@@ -147,7 +150,10 @@ export function App() {
                     {activeView.title}
                   </span>
                   {isExplorer && workspace.openProjects.length > 1 && (
-                    <span className="shrink-0 rounded-full bg-white/[0.06] px-1.5 py-px text-[9.5px] font-medium text-faint">
+                    <span
+                      title={`${workspace.openProjects.length} projects in workspace (auto-saved)`}
+                      className="shrink-0 rounded-full bg-white/[0.06] px-1.5 py-px text-[9.5px] font-medium text-faint"
+                    >
                       {workspace.openProjects.length}
                     </span>
                   )}
@@ -171,6 +177,20 @@ export function App() {
                   </span>
                 )}
               </div>
+              {workspace.workspaceNotice && (
+                <div className="flex shrink-0 items-start gap-2 border-b border-warning/25 bg-warning/10 px-3 py-2 text-[calc(11px*var(--ui-scale,1))] leading-snug text-warning">
+                  <p className="min-w-0 flex-1">{workspace.workspaceNotice}</p>
+                  <button
+                    type="button"
+                    title="Dismiss"
+                    aria-label="Dismiss workspace notice"
+                    onClick={() => ctx.workspace.clearWorkspaceNotice()}
+                    className="icon-button -mr-1 h-5 w-5 shrink-0 text-warning/80 hover:bg-warning/10 hover:text-warning"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
               <div className="min-h-0 flex-1">
                 {SidebarComponent ? (
                   <SidebarComponent />
@@ -207,6 +227,7 @@ export function App() {
       <StatusBar />
     </div>
     <SettingsModal />
+    <WorkspaceSwitcherModal />
     <AnnotationComposerModal />
     </>
   )

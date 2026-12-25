@@ -42,11 +42,11 @@ pub fn percent_encode(value: &str) -> String {
 }
 
 /// Compute the window title and `WebviewUrl::App` path for a new window.
-/// When `initial_root` is given it is canonicalized first and passed to the
-/// frontend as `index.html?project=<percent-encoded>`.
+/// An explicit `New Window` request starts blank (`?window=new`) so it never
+/// triggers a session restore; `initial_root` opens `?project=<encoded>`.
 pub fn project_window_target(initial_root: Option<&str>) -> Result<(String, String), String> {
     match initial_root {
-        None => Ok(("Farledge".to_string(), "index.html".to_string())),
+        None => Ok(("Farledge".to_string(), "index.html?window=new".to_string())),
         Some(raw) => {
             let canonical = canonical_root(raw)?;
             let canonical_string = canonical.to_string_lossy().into_owned();
@@ -103,14 +103,13 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|err| format!("Cannot open link: {err}"))
 }
 
-/// Open a new native Tauri window with its own Cordis + React runtime.
-/// Optionally starts with a project (validated + query-encoded) already open.
-/// Must stay async: building a window in a sync command deadlocks on Windows.
-#[tauri::command]
-pub async fn create_window(app: AppHandle, initial_root: Option<String>) -> Result<String, String> {
-    let (title, url_path) = project_window_target(initial_root.as_deref())?;
-    let label = next_window_label();
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url_path.into()))
+fn build_app_window(
+    app: &AppHandle,
+    label: &str,
+    title: String,
+    url_path: String,
+) -> Result<(), String> {
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App(url_path.into()))
         .title(title)
         .inner_size(1280.0, 820.0)
         .min_inner_size(900.0, 600.0)
@@ -118,7 +117,38 @@ pub async fn create_window(app: AppHandle, initial_root: Option<String>) -> Resu
         .theme(Some(Theme::Dark))
         .build()
         .map_err(|err| format!("Cannot create window: {err}"))?;
+    Ok(())
+}
+
+/// Open a new `win-*` window with its own Cordis + React runtime.
+pub fn create_app_window(
+    app: &AppHandle,
+    title: String,
+    url_path: String,
+) -> Result<String, String> {
+    let label = next_window_label();
+    build_app_window(app, &label, title, url_path)?;
     Ok(label)
+}
+
+/// Recreate the original `main` window (used when macOS reopens the app).
+pub fn create_main_window(app: &AppHandle) -> Result<String, String> {
+    build_app_window(
+        app,
+        "main",
+        "Farledge".to_string(),
+        "index.html".to_string(),
+    )?;
+    Ok("main".to_string())
+}
+
+/// Open a new native Tauri window with its own Cordis + React runtime.
+/// Optionally starts with a project (validated + query-encoded) already open.
+/// Must stay async: building a window in a sync command deadlocks on Windows.
+#[tauri::command]
+pub async fn create_window(app: AppHandle, initial_root: Option<String>) -> Result<String, String> {
+    let (title, url_path) = project_window_target(initial_root.as_deref())?;
+    create_app_window(&app, title, url_path)
 }
 
 #[cfg(test)]
@@ -158,7 +188,7 @@ mod tests {
     fn project_window_target_encodes_query_and_builds_title() {
         let (title, url) = project_window_target(None).unwrap();
         assert_eq!(title, "Farledge");
-        assert_eq!(url, "index.html");
+        assert_eq!(url, "index.html?window=new");
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("proj #1 & 中文 ?");

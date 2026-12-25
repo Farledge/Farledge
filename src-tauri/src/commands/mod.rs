@@ -3,6 +3,7 @@ pub mod fs;
 pub mod git;
 pub mod media;
 pub mod pty;
+pub mod session;
 pub mod system;
 pub mod watcher;
 

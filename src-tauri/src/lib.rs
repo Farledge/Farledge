@@ -3,6 +3,7 @@ pub mod ipc_control;
 
 use commands::media::{self, MediaRootsState};
 use commands::pty::{self, PtyState};
+use commands::session::SessionState;
 use commands::watcher::{self, WatcherState};
 use tauri::Manager;
 
@@ -54,9 +55,19 @@ pub fn run() {
             commands::pty::pty_kill,
             commands::pty::pty_kill_for_cwd,
             commands::system::create_window,
+            commands::session::session_bootstrap,
+            commands::session::session_take_window_restore,
+            commands::session::session_update_window,
+            commands::session::session_list_workspaces,
+            commands::session::session_get_workspace,
+            commands::session::session_rename_workspace,
+            commands::session::session_remove_workspace,
+            commands::session::session_open_workspace_in_new_window,
             ipc_control::control_reply,
         ])
         .setup(|app| {
+            let session_dir = app.path().app_data_dir().ok();
+            app.manage(SessionState::load(session_dir));
             if let Err(err) = ipc_control::start_control_server(app.handle().clone()) {
                 eprintln!("[farledge] local control server unavailable: {err}");
             }
@@ -74,13 +85,42 @@ pub fn run() {
                 if let Some(state) = window.try_state::<MediaRootsState>() {
                     media::cleanup_window_media_roots(&state, &label);
                 }
+                if let Some(state) = window.try_state::<SessionState>() {
+                    let has_other_windows = window
+                        .app_handle()
+                        .webview_windows()
+                        .keys()
+                        .any(|other| other.as_str() != label.as_str());
+                    state.handle_window_destroyed(&label, has_other_windows);
+                }
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Farledge")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::Exit => {
                 ipc_control::cleanup_control_socket(app_handle);
             }
+            tauri::RunEvent::ExitRequested { .. } => {
+                if let Some(state) = app_handle.try_state::<SessionState>() {
+                    state.mark_quitting();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if has_visible_windows || !app_handle.webview_windows().is_empty() {
+                    return;
+                }
+                if let Some(state) = app_handle.try_state::<SessionState>() {
+                    state.reset_for_reopen();
+                }
+                if let Err(error) = commands::system::create_main_window(app_handle) {
+                    eprintln!("[farledge] failed to recreate main window: {error}");
+                }
+            }
+            _ => {}
         });
 }
