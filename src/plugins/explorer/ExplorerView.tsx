@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react'
 import {
   ChevronRight,
@@ -41,6 +42,12 @@ import {
   type DirState,
 } from './treeCache'
 import { buildTreeRows, type CreateTarget, type RenameTarget, type TreeRow } from './treeRows'
+import { TreeContextMenu } from './TreeContextMenuPanel'
+import type {
+  TreeContextMenuActionId,
+  TreeContextMenuState,
+  TreeContextMenuTarget,
+} from './treeContextMenu'
 import { VirtualRows } from './VirtualRows'
 
 /** Last dotfile visibility the tree cache was loaded with (module-level so it survives unmount). */
@@ -176,6 +183,7 @@ export function ExplorerView() {
   const [creating, setCreating] = useState<CreateTarget | null>(null)
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<TreeContextMenuState | null>(null)
 
   const activeRootRef = useRef<string | null>(activeRoot)
   const showHiddenRef = useRef(showHidden)
@@ -227,6 +235,32 @@ export function ExplorerView() {
     [loadDir],
   )
 
+  const reloadDirTree = useCallback(
+    (projectRoot: string, targetDir: string) => {
+      const dir = isPathWithin(targetDir, projectRoot) ? targetDir : projectRoot
+      const cache = ensureTreeCache(projectRoot)
+      // Cached folders under this target are now out of date; collapsed ones
+      // stay marked stale and are reloaded when expanded again.
+      for (const key of Object.keys(cache.dirs)) {
+        if (isPathWithin(key, dir)) cache.staleDirs.add(key)
+      }
+      const targets = new Set<string>([dir])
+      for (const expanded of cache.expanded) {
+        if (isPathWithin(expanded, dir)) targets.add(expanded)
+      }
+      for (const target of targets) void loadDir(projectRoot, target)
+    },
+    [loadDir],
+  )
+
+  const reloadFileNode = useCallback(
+    (projectRoot: string, filePath: string) => {
+      setActionError(null)
+      void loadDir(projectRoot, dirname(filePath))
+    },
+    [loadDir],
+  )
+
   // Ensure every open project has a tree cache and initial root load when expanded.
   useEffect(() => {
     let mutated = false
@@ -266,6 +300,9 @@ export function ExplorerView() {
     const offClose = ctx.workspace.onProjectClose((closedRoot) => {
       setCreating((current) => (current?.projectRoot === closedRoot ? null : current))
       setRenaming((current) => (current?.projectRoot === closedRoot ? null : current))
+      setContextMenu((current) =>
+        current?.target.projectRoot === closedRoot ? null : current,
+      )
       bump()
     })
 
@@ -362,6 +399,34 @@ export function ExplorerView() {
     ensureExpanded(projectRoot, projectRoot)
     ensureExpanded(projectRoot, target)
     setCreating({ projectRoot, parentDir: target, isDir })
+  }
+
+  const openContextMenu = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    target: TreeContextMenuTarget,
+  ) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setContextMenu({ target, x: event.clientX, y: event.clientY })
+  }
+
+  const handleContextMenuAction = (
+    actionId: TreeContextMenuActionId,
+    target: TreeContextMenuTarget,
+  ) => {
+    if (actionId === 'new-file') {
+      if (target.kind !== 'file') startCreate(target.projectRoot, false, target.dir)
+      return
+    }
+    if (actionId === 'new-folder') {
+      if (target.kind !== 'file') startCreate(target.projectRoot, true, target.dir)
+      return
+    }
+    if (target.kind === 'file') {
+      reloadFileNode(target.projectRoot, target.entry.path)
+    } else {
+      reloadDirTree(target.projectRoot, target.dir)
+    }
   }
 
   const handleCreate = async (name: string): Promise<boolean> => {
@@ -535,6 +600,14 @@ export function ExplorerView() {
         tabIndex={0}
         title={badge ? `${entry.relativePath} · ${badge.label}` : entry.relativePath}
         onClick={() => (entry.isDir ? toggleDir(projectRoot, entry) : openFile(projectRoot, entry))}
+        onContextMenu={(event) =>
+          openContextMenu(
+            event,
+            entry.isDir
+              ? { kind: 'dir', projectRoot, dir: entry.path }
+              : { kind: 'file', projectRoot, entry },
+          )
+        }
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
@@ -787,6 +860,13 @@ export function ExplorerView() {
                 aria-expanded={isExpanded}
                 title={project.root}
                 onClick={() => handleProjectHeaderClick(project.root)}
+                onContextMenu={(event) =>
+                  openContextMenu(event, {
+                    kind: 'project',
+                    projectRoot: project.root,
+                    dir: project.root,
+                  })
+                }
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault()
@@ -891,6 +971,17 @@ export function ExplorerView() {
           )
         })}
       </div>
+
+      {contextMenu && (
+        <TreeContextMenu
+          target={contextMenu.target}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          scroller={scroller}
+          onAction={handleContextMenuAction}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </div>
   )
 }
