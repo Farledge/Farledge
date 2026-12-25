@@ -62,6 +62,23 @@ describe('buildContextMenuActions', () => {
     ])
   })
 
+  it('formats a multi-item copy label when copyCount is greater than 1', () => {
+    const fileActions = buildContextMenuActions('file', { canPaste: true, copyCount: 3 })
+    expect(fileActions.find((action) => action.id === 'copy')?.label).toBe('Copy 3 Items')
+    const dirActions = buildContextMenuActions('dir', { canPaste: true, copyCount: 2 })
+    expect(dirActions.find((action) => action.id === 'copy')?.label).toBe('Copy 2 Items')
+  })
+
+  it('keeps Copy for a single selected item or omitted copyCount', () => {
+    expect(
+      buildContextMenuActions('file', { copyCount: 1 }).find((action) => action.id === 'copy')
+        ?.label,
+    ).toBe('Copy')
+    expect(
+      buildContextMenuActions('dir').find((action) => action.id === 'copy')?.label,
+    ).toBe('Copy')
+  })
+
   it('offers New File, New Folder, disabled Paste, and Reload for the project root header', () => {
     expect(buildContextMenuActions('project')).toEqual([
       { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },

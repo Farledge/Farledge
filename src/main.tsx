@@ -13,6 +13,7 @@ import { SettingsService } from './core/services/settings'
 import { AnnotationService } from './core/services/annotations'
 import { registerCoreCommands } from './core/registerCommands'
 import { installControlBridge } from './core/controlBridge'
+import { isMainWindow } from './core/ipc/window'
 import { CordisProvider } from './core/hooks/useCordis'
 import { explorerPlugin } from './plugins/explorer'
 import { gitPlugin } from './plugins/git'
@@ -71,6 +72,9 @@ async function bootstrap(): Promise<void> {
     } catch (error) {
       console.error('[farledge] failed to open project from URL', error)
     }
+  } else if (isMainWindow()) {
+    await ctx.workspace.restoreSession()
+    ctx.workspace.enableSessionPersistence()
   }
 
   const container = document.getElementById('root')

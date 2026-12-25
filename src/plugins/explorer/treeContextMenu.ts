@@ -52,12 +52,16 @@ export const CONTEXT_MENU_VIEWPORT_MARGIN = 8
 
 export function buildContextMenuActions(
   kind: TreeContextMenuKind,
-  options?: { canPaste?: boolean },
+  options?: { canPaste?: boolean; copyCount?: number },
 ): TreeContextMenuActionDescriptor[] {
   const canPaste = options?.canPaste ?? false
+  const copyLabel =
+    options?.copyCount && options.copyCount > 1
+      ? `Copy ${options.copyCount} Items`
+      : 'Copy'
   if (kind === 'file') {
     return [
-      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: false },
+      { id: 'copy', label: copyLabel, icon: 'copy', separatorBefore: false },
       {
         id: 'paste',
         label: 'Paste',
@@ -72,7 +76,7 @@ export function buildContextMenuActions(
     return [
       { id: 'new-file', label: 'New File', icon: 'file-plus', separatorBefore: false },
       { id: 'new-folder', label: 'New Folder', icon: 'folder-plus', separatorBefore: false },
-      { id: 'copy', label: 'Copy', icon: 'copy', separatorBefore: true },
+      { id: 'copy', label: copyLabel, icon: 'copy', separatorBefore: true },
       {
         id: 'paste',
         label: 'Paste',

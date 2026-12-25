@@ -53,12 +53,22 @@ import {
 } from './treeCache'
 import { buildTreeRows, type CreateTarget, type RenameTarget, type TreeRow } from './treeRows'
 import {
+  dragDropPositionToCssPoint,
   formatImportNotice,
   isSameDropTarget,
-  physicalToCssPoint,
   resolveDropTargetFromElement,
   type DropTarget,
 } from './treeDropTarget'
+import {
+  EMPTY_SELECTION,
+  getOrderedSelectedPaths,
+  hasSelectedPath,
+  pruneSelectionUnder,
+  selectRange,
+  selectSingle,
+  toggleSelection,
+  type TreeSelection,
+} from './treeSelection'
 import { TreeContextMenu } from './TreeContextMenuPanel'
 import type {
   ExplorerClipboardItem,
@@ -71,8 +81,8 @@ import { VirtualRows } from './VirtualRows'
 /** Last dotfile visibility the tree cache was loaded with (module-level so it survives unmount). */
 let lastAppliedShowHidden: boolean | null = null
 
-/** Copied tree item survives sidebar switches/unmounts for the life of the window. */
-let lastClipboard: ExplorerClipboardItem | null = null
+/** Copied tree items survive sidebar switches/unmounts for the life of the window. */
+let lastClipboard: ExplorerClipboardItem[] = []
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -217,7 +227,8 @@ export function ExplorerView() {
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<TreeContextMenuState | null>(null)
-  const [clipboard, setClipboard] = useState<ExplorerClipboardItem | null>(lastClipboard)
+  const [clipboard, setClipboard] = useState<ExplorerClipboardItem[]>(lastClipboard)
+  const [selection, setSelection] = useState<TreeSelection>(EMPTY_SELECTION)
   const [systemHasFiles, setSystemHasFiles] = useState(false)
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null)
 
@@ -312,7 +323,7 @@ export function ExplorerView() {
     [loadDir],
   )
 
-  const updateClipboard = useCallback((next: ExplorerClipboardItem | null) => {
+  const updateClipboard = useCallback((next: ExplorerClipboardItem[]) => {
     lastClipboard = next
     setClipboard(next)
   }, [])
@@ -367,8 +378,13 @@ export function ExplorerView() {
     const offClose = ctx.workspace.onProjectClose((closedRoot) => {
       setCreating((current) => (current?.projectRoot === closedRoot ? null : current))
       setRenaming((current) => (current?.projectRoot === closedRoot ? null : current))
+      setSelection((current) =>
+        current.projectRoot === closedRoot ? EMPTY_SELECTION : current,
+      )
       if (contextMenuRef.current?.target.projectRoot === closedRoot) closeContextMenu()
-      if (lastClipboard?.projectRoot === closedRoot) updateClipboard(null)
+      if (lastClipboard.some((item) => item.projectRoot === closedRoot)) {
+        updateClipboard([])
+      }
       bump()
     })
 
@@ -388,7 +404,11 @@ export function ExplorerView() {
           setDropTarget(null)
           return
         }
-        const point = physicalToCssPoint(payload.position, window.devicePixelRatio || 1)
+        const point = dragDropPositionToCssPoint(
+          payload.position,
+          window.devicePixelRatio || 1,
+          isMacPlatform(),
+        )
         const target = resolveDropTargetFromElement(
           document.elementFromPoint(point.x, point.y),
           scrollerRef.current,
@@ -515,12 +535,54 @@ export function ExplorerView() {
     setCreating({ projectRoot, parentDir: target, isDir })
   }
 
+  const visibleEntryPaths = (projectRoot: string): string[] => {
+    const cache = ensureTreeCache(projectRoot)
+    const paths: string[] = []
+    for (const row of buildTreeRows(cache, projectRoot, creating, renaming)) {
+      if (row.kind === 'entry') paths.push(row.entry.path)
+    }
+    return paths
+  }
+
+  const entryMetaMap = (
+    projectRoot: string,
+  ): Map<string, Pick<DirEntry, 'path' | 'name' | 'isDir'>> => {
+    const cache = ensureTreeCache(projectRoot)
+    const map = new Map<string, Pick<DirEntry, 'path' | 'name' | 'isDir'>>()
+    for (const state of Object.values(cache.dirs)) {
+      for (const entry of state.entries) {
+        map.set(entry.path, { path: entry.path, name: entry.name, isDir: entry.isDir })
+      }
+    }
+    return map
+  }
+
+  const selectedItemsForCopy = (projectRoot: string) => {
+    const paths = getOrderedSelectedPaths(selection, projectRoot, visibleEntryPaths(projectRoot))
+    const metas = entryMetaMap(projectRoot)
+    const cache = ensureTreeCache(projectRoot)
+    return paths.map(
+      (path) =>
+        metas.get(path) ?? {
+          path,
+          name: basename(path),
+          isDir: Boolean(cache.dirs[path]),
+        },
+    )
+  }
+
   const openContextMenu = (
     event: ReactMouseEvent<HTMLDivElement>,
     target: TreeContextMenuTarget,
   ) => {
     event.preventDefault()
     event.stopPropagation()
+    if (target.kind !== 'project') {
+      const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+      if (!hasSelectedPath(selection, target.projectRoot, targetPath)) {
+        setSelection(selectSingle(target.projectRoot, targetPath))
+      }
+    }
     menuTokenRef.current += 1
     const token = menuTokenRef.current
     setSystemHasFiles(false)
@@ -532,20 +594,28 @@ export function ExplorerView() {
       .catch(() => undefined)
   }
 
-  const handleCopy = (
+  const handleCopyItems = (
     projectRoot: string,
-    entry: Pick<DirEntry, 'path' | 'name' | 'isDir'>,
+    items: Pick<DirEntry, 'path' | 'name' | 'isDir'>[],
   ) => {
-    updateClipboard({
+    if (items.length === 0) return
+    updateClipboard(
+      items.map((item) => ({
+        projectRoot,
+        path: item.path,
+        name: item.name,
+        isDir: item.isDir,
+      })),
+    )
+    void writeClipboardFiles(
       projectRoot,
-      path: entry.path,
-      name: entry.name,
-      isDir: entry.isDir,
-    })
-    void writeClipboardFiles(projectRoot, [entry.path]).catch((err) => {
+      items.map((item) => item.path),
+    ).catch((err) => {
       console.warn('[farledge] failed to write system clipboard', err)
     })
-    ctx.tabs.showNotice(`Copied "${entry.name}"`)
+    ctx.tabs.showNotice(
+      items.length === 1 ? `Copied "${items[0]?.name ?? ''}"` : `Copied ${items.length} items`,
+    )
   }
 
   const importPaths = async (
@@ -578,22 +648,29 @@ export function ExplorerView() {
       await importPaths(externalPaths, destProjectRoot, destDir, 'Pasted')
       return
     }
-    if (!clipboard) return
+    if (clipboard.length === 0) return
+    const created: DirEntry[] = []
     try {
-      const entry = await copyEntry(
-        clipboard.projectRoot,
-        clipboard.path,
-        destProjectRoot,
-        destDir,
-      )
-      setActionError(null)
-      activateProject(destProjectRoot)
-      ensureExpanded(destProjectRoot, destProjectRoot)
-      ensureExpanded(destProjectRoot, destDir)
-      void loadDir(destProjectRoot, destDir)
-      ctx.tabs.showNotice(`Pasted "${entry.name}"`)
+      for (const item of clipboard) {
+        const entry = await copyEntry(
+          item.projectRoot,
+          item.path,
+          destProjectRoot,
+          destDir,
+        )
+        created.push(entry)
+      }
+      if (created.length > 0) {
+        setActionError(null)
+        activateProject(destProjectRoot)
+        ensureExpanded(destProjectRoot, destProjectRoot)
+        ensureExpanded(destProjectRoot, destDir)
+        ctx.tabs.showNotice(formatImportNotice('Pasted', created))
+      }
     } catch (reason) {
       setActionError(errorText(reason))
+    } finally {
+      void loadDir(destProjectRoot, destDir)
     }
   }
 
@@ -602,13 +679,19 @@ export function ExplorerView() {
     target: TreeContextMenuTarget,
   ) => {
     if (actionId === 'copy') {
-      if (target.kind === 'file') handleCopy(target.projectRoot, target.entry)
-      else if (target.kind === 'dir') {
-        handleCopy(target.projectRoot, {
-          path: target.dir,
-          name: basename(target.dir),
-          isDir: true,
-        })
+      if (target.kind === 'project') return
+      const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+      if (
+        hasSelectedPath(selection, target.projectRoot, targetPath) &&
+        selection.paths.length > 1
+      ) {
+        handleCopyItems(target.projectRoot, selectedItemsForCopy(target.projectRoot))
+      } else if (target.kind === 'file') {
+        handleCopyItems(target.projectRoot, [target.entry])
+      } else {
+        handleCopyItems(target.projectRoot, [
+          { path: target.dir, name: basename(target.dir), isDir: true },
+        ])
       }
       return
     }
@@ -668,6 +751,9 @@ export function ExplorerView() {
       await ctx.tabs.closeTabsUnder(oldPath, true, projectRoot)
       setRenaming(null)
       setActionError(null)
+      setSelection((current) =>
+        pruneSelectionUnder(current, projectRoot, oldPath, isPathWithin),
+      )
 
       const cache = projectTrees.get(projectRoot)
       if (cache) {
@@ -725,6 +811,9 @@ export function ExplorerView() {
       await deleteEntry(projectRoot, entry.path)
       await ctx.tabs.closeTabsUnder(entry.path, true, projectRoot)
       setActionError(null)
+      setSelection((current) =>
+        pruneSelectionUnder(current, projectRoot, entry.path, isPathWithin),
+      )
       setRenaming((current) =>
         current && current.projectRoot === projectRoot && current.path === entry.path
           ? null
@@ -783,6 +872,37 @@ export function ExplorerView() {
     ctx.tabs.openFile(projectRoot, entry)
   }
 
+  const handleEntryClick = (
+    projectRoot: string,
+    entry: DirEntry,
+    event: ReactMouseEvent<HTMLDivElement>,
+  ) => {
+    const isToggleMod = isMacPlatform()
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey
+    if (event.shiftKey && !event.altKey) {
+      event.preventDefault()
+      activateProject(projectRoot)
+      const cache = ensureTreeCache(projectRoot)
+      cache.selectedDir = entry.isDir ? entry.path : dirname(entry.path)
+      setSelection((current) =>
+        selectRange(current, projectRoot, entry.path, visibleEntryPaths(projectRoot)),
+      )
+      return
+    }
+    if (isToggleMod && !event.altKey) {
+      event.preventDefault()
+      activateProject(projectRoot)
+      const cache = ensureTreeCache(projectRoot)
+      cache.selectedDir = entry.isDir ? entry.path : dirname(entry.path)
+      setSelection((current) => toggleSelection(current, projectRoot, entry.path))
+      return
+    }
+    setSelection(selectSingle(projectRoot, entry.path))
+    if (entry.isDir) toggleDir(projectRoot, entry)
+    else openFile(projectRoot, entry)
+  }
+
   const renderEntry = (
     projectRoot: string,
     { entry, depth, open }: Extract<TreeRow, { kind: 'entry' }>,
@@ -800,6 +920,13 @@ export function ExplorerView() {
       entry.isDir &&
       dropTarget?.projectRoot === projectRoot &&
       dropTarget.dir === entry.path
+    const isSelected = hasSelectedPath(selection, projectRoot, entry.path)
+    const isMultiSelected = isSelected && selection.paths.length > 1
+    const rowToneClass = isSelected
+      ? `bg-accent-soft text-text${isMultiSelected ? ' ring-1 ring-inset ring-accent/40' : ''}`
+      : isActiveFile
+        ? 'bg-white/[0.05] text-text'
+        : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
 
     return (
       <div
@@ -808,7 +935,7 @@ export function ExplorerView() {
         data-drop-project={projectRoot}
         data-drop-dir={entry.isDir ? entry.path : dirname(entry.path)}
         title={badge ? `${entry.relativePath} · ${badge.label}` : entry.relativePath}
-        onClick={() => (entry.isDir ? toggleDir(projectRoot, entry) : openFile(projectRoot, entry))}
+        onClick={(event) => handleEntryClick(projectRoot, entry, event)}
         onContextMenu={(event) =>
           openContextMenu(
             event,
@@ -829,18 +956,23 @@ export function ExplorerView() {
           if (key === 'c') {
             event.preventDefault()
             event.stopPropagation()
-            handleCopy(projectRoot, entry)
+            if (
+              hasSelectedPath(selection, projectRoot, entry.path) &&
+              selection.paths.length > 1
+            ) {
+              handleCopyItems(projectRoot, selectedItemsForCopy(projectRoot))
+            } else {
+              handleCopyItems(projectRoot, [entry])
+            }
           } else if (key === 'v') {
             event.preventDefault()
             event.stopPropagation()
             void handlePaste(projectRoot, entry.isDir ? entry.path : dirname(entry.path))
           }
         }}
-        className={`group mx-1.5 flex h-full cursor-default items-center gap-1 rounded-md pr-1 text-[calc(12.5px*var(--ui-scale,1))] outline-none transition-colors ${
-          isActiveFile
-            ? 'bg-accent-soft text-text'
-            : 'text-text/85 hover:bg-hover hover:text-text focus-visible:bg-hover'
-        } ${isDropTarget ? 'ring-1 ring-inset ring-accent bg-accent-soft/60' : ''}`}
+        className={`group mx-1.5 flex h-full cursor-default items-center gap-1 rounded-md pr-1 text-[calc(12.5px*var(--ui-scale,1))] outline-none transition-colors ${rowToneClass} ${
+          isDropTarget ? 'ring-1 ring-inset ring-accent bg-accent-soft/60' : ''
+        }`}
         style={{ paddingLeft: 8 + depth * 12 }}
       >
         <span className="flex h-4 w-4 shrink-0 items-center justify-center">
@@ -999,6 +1131,17 @@ export function ExplorerView() {
     return 'project root'
   })()
 
+  const contextMenuCopyCount = (() => {
+    if (!contextMenu || contextMenu.target.kind === 'project') return 1
+    const targetPath =
+      contextMenu.target.kind === 'file'
+        ? contextMenu.target.entry.path
+        : contextMenu.target.dir
+    return hasSelectedPath(selection, contextMenu.target.projectRoot, targetPath)
+      ? selection.paths.length
+      : 1
+  })()
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-border px-2">
@@ -1084,7 +1227,10 @@ export function ExplorerView() {
                 data-project-root={project.root}
                 aria-expanded={isExpanded}
                 title={project.root}
-                onClick={() => handleProjectHeaderClick(project.root)}
+                onClick={() => {
+                  setSelection(EMPTY_SELECTION)
+                  handleProjectHeaderClick(project.root)
+                }}
                 onContextMenu={(event) =>
                   openContextMenu(event, {
                     kind: 'project',
@@ -1215,7 +1361,8 @@ export function ExplorerView() {
           target={contextMenu.target}
           x={contextMenu.x}
           y={contextMenu.y}
-          canPaste={Boolean(clipboard) || systemHasFiles}
+          canPaste={clipboard.length > 0 || systemHasFiles}
+          copyCount={contextMenuCopyCount}
           scroller={scroller}
           onAction={handleContextMenuAction}
           onClose={closeContextMenu}

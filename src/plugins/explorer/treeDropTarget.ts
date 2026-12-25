@@ -14,6 +14,20 @@ export function physicalToCssPoint(
   return { x: position.x / ratio, y: position.y / ratio }
 }
 
+/**
+ * macOS wry drag events report positions in logical points (CSS pixels), while
+ * other platforms report physical pixels. Avoid dividing macOS coordinates by
+ * the Retina devicePixelRatio or drops land far above the intended row.
+ */
+export function dragDropPositionToCssPoint(
+  position: { x: number; y: number },
+  devicePixelRatio: number,
+  isMac: boolean,
+): { x: number; y: number } {
+  if (isMac) return { x: position.x, y: position.y }
+  return physicalToCssPoint(position, devicePixelRatio)
+}
+
 export function formatImportNotice(
   verb: 'Pasted' | 'Imported',
   entries: readonly Pick<DirEntry, 'name'>[],

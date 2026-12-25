@@ -15,6 +15,7 @@ export interface TreeContextMenuProps {
   x: number
   y: number
   canPaste?: boolean
+  copyCount?: number
   scroller?: HTMLElement | null
   onAction: (actionId: TreeContextMenuActionId, target: TreeContextMenuTarget) => void
   onClose: () => void
@@ -33,6 +34,7 @@ export function TreeContextMenu({
   x,
   y,
   canPaste = false,
+  copyCount,
   scroller = null,
   onAction,
   onClose,
@@ -41,8 +43,8 @@ export function TreeContextMenu({
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [position, setPosition] = useState({ x, y })
   const actions = useMemo(
-    () => buildContextMenuActions(target.kind, { canPaste }),
-    [target.kind, canPaste],
+    () => buildContextMenuActions(target.kind, { canPaste, copyCount }),
+    [target.kind, canPaste, copyCount],
   )
 
   const closeRef = useRef(onClose)

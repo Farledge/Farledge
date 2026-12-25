@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  dragDropPositionToCssPoint,
   formatImportNotice,
   isSameDropTarget,
   physicalToCssPoint,
@@ -30,6 +31,26 @@ describe('physicalToCssPoint', () => {
   })
 })
 
+describe('dragDropPositionToCssPoint', () => {
+  it('leaves macOS logical coordinates unchanged even on Retina displays', () => {
+    expect(dragDropPositionToCssPoint({ x: 200, y: 100 }, 2, true)).toEqual({
+      x: 200,
+      y: 100,
+    })
+  })
+
+  it('divides non-macOS physical coordinates by the device pixel ratio', () => {
+    expect(dragDropPositionToCssPoint({ x: 200, y: 100 }, 2, false)).toEqual({
+      x: 100,
+      y: 50,
+    })
+  })
+
+  it('falls back safely for invalid ratios on non-macOS', () => {
+    expect(dragDropPositionToCssPoint({ x: 30, y: 40 }, 0, false)).toEqual({ x: 30, y: 40 })
+  })
+})
+
 describe('formatImportNotice', () => {
   it('names a single imported item', () => {
     expect(formatImportNotice('Pasted', [{ name: 'a.txt' }])).toBe('Pasted "a.txt"')
@@ -51,6 +72,22 @@ describe('resolveDropTargetFromElement', () => {
       projectRoot: '/project',
       dir: '/project/src',
     })
+  })
+
+  it('resolves the exact folder when elementFromPoint hits a child icon or label', () => {
+    const folderRow = { dataset: { dropProject: '/project', dropDir: '/project/src/nested' } }
+    const selectors: string[] = []
+    const childIcon = {
+      closest: (selector: string) => {
+        selectors.push(selector)
+        return folderRow
+      },
+    } as unknown as Element
+    expect(resolveDropTargetFromElement(childIcon, null, '/project')).toEqual({
+      projectRoot: '/project',
+      dir: '/project/src/nested',
+    })
+    expect(selectors).toEqual(['[data-drop-dir][data-drop-project]'])
   })
 
   it('falls back to the active root inside the tree scroller', () => {

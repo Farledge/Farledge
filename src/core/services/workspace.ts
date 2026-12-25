@@ -34,7 +34,56 @@ export interface WorkspaceSnapshot {
 }
 
 const RECENT_KEY = 'farledge.recentProjects.v1'
+const SESSION_KEY = 'farledge.session.v1'
 const MAX_RECENT = 12
+
+export interface WorkspaceSession {
+  roots: string[]
+  activeRoot: string | null
+}
+
+export function parseWorkspaceSession(raw: string | null): WorkspaceSession {
+  const empty: WorkspaceSession = { roots: [], activeRoot: null }
+  if (!raw) return empty
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty
+    const data = parsed as { roots?: unknown; activeRoot?: unknown }
+    const roots: string[] = []
+    const seen = new Set<string>()
+    if (Array.isArray(data.roots)) {
+      for (const item of data.roots) {
+        if (typeof item !== 'string' || item.length === 0) continue
+        if (seen.has(item)) continue
+        seen.add(item)
+        roots.push(item)
+      }
+    }
+    const activeRoot =
+      typeof data.activeRoot === 'string' && roots.includes(data.activeRoot)
+        ? data.activeRoot
+        : (roots[0] ?? null)
+    return { roots, activeRoot }
+  } catch {
+    return empty
+  }
+}
+
+export function loadSession(): WorkspaceSession {
+  try {
+    return parseWorkspaceSession(globalThis.localStorage?.getItem(SESSION_KEY) ?? null)
+  } catch {
+    return { roots: [], activeRoot: null }
+  }
+}
+
+export function persistSession(session: WorkspaceSession): void {
+  try {
+    globalThis.localStorage?.setItem(SESSION_KEY, JSON.stringify(session))
+  } catch {
+    // Storage may be unavailable (private mode); session persistence is best-effort.
+  }
+}
 
 function displayName(root: string): string {
   return basename(root) || stripTrailingSep(root) || root
@@ -195,6 +244,7 @@ export class WorkspaceService extends Service {
   private snapshot: WorkspaceSnapshot
   private watcherIgnoreKey: string | null = null
   private watcherIgnoreSync: Promise<void> = Promise.resolve()
+  private persistSessionEnabled = false
 
   private readonly notifier = new SnapshotNotifier('workspace')
   private readonly activeListeners = new Set<(root: string | null) => void>()
@@ -318,6 +368,7 @@ export class WorkspaceService extends Service {
         this.activeRoot = root
         this.commit()
         this.emitActiveChange(root)
+        this.saveSession()
       } else {
         this.commit()
       }
@@ -349,6 +400,7 @@ export class WorkspaceService extends Service {
     this.commit()
     this.emitProjectOpen(root)
     this.emitActiveChange(root)
+    this.saveSession()
   }
 
   /** Activate an already-open project instantly. No other project is touched. */
@@ -358,6 +410,62 @@ export class WorkspaceService extends Service {
     this.activeRoot = root
     this.commit()
     this.emitActiveChange(root)
+    this.saveSession()
+  }
+
+  /** Opt in to persisting the open-project session (main window only). */
+  enableSessionPersistence(): void {
+    this.persistSessionEnabled = true
+  }
+
+  private saveSession(): void {
+    if (!this.persistSessionEnabled) return
+    persistSession({
+      roots: this.openProjects.map((project) => project.root),
+      activeRoot: this.activeRoot,
+    })
+  }
+
+  /**
+   * Restore the last saved session. Inaccessible roots are skipped so deleted
+   * or moved folders never enter the open project list.
+   */
+  async restoreSession(): Promise<number> {
+    const session = loadSession()
+    if (session.roots.length === 0) return 0
+    const wasEnabled = this.persistSessionEnabled
+    this.persistSessionEnabled = false
+    try {
+      for (const root of session.roots) {
+        let canonical: string
+        try {
+          canonical = await canonicalizeRoot(root)
+        } catch {
+          continue
+        }
+        try {
+          await this.openProject(canonical)
+        } catch (error) {
+          console.error('[farledge] failed to restore project', root, error)
+        }
+      }
+      if (session.activeRoot) {
+        let match = this.openProjects.find((project) => project.root === session.activeRoot)
+        if (!match) {
+          try {
+            const canonicalActive = await canonicalizeRoot(session.activeRoot)
+            match = this.openProjects.find((project) => project.root === canonicalActive)
+          } catch {
+            // The saved active root is no longer accessible; keep the last opened project active.
+          }
+        }
+        if (match) this.switchProject(match.root)
+      }
+    } finally {
+      this.persistSessionEnabled = wasEnabled
+    }
+    this.saveSession()
+    return this.openProjects.length
   }
 
   async closeProject(root?: string): Promise<void> {
@@ -394,6 +502,7 @@ export class WorkspaceService extends Service {
     this.commit()
     this.emitProjectClose(target)
     if (wasActive) this.emitActiveChange(this.activeRoot)
+    this.saveSession()
 
     if (fiber) {
       try {
