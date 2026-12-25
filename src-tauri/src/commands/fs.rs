@@ -742,6 +742,56 @@ pub fn rename_entry_impl(root: &str, old_path: &str, new_name: &str) -> Result<D
     build_entry(&root_path, &target)
 }
 
+pub fn validate_trash_target(root: &str, path: &str) -> Result<PathBuf, String> {
+    let root_path = canonical_root(root)?;
+    let resolved = match resolve_entry(&root_path, path) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let candidate = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                root_path.join(path)
+            };
+            if candidate.canonicalize().ok().as_deref() == Some(root_path.as_path()) {
+                return Err("Cannot delete the project root".into());
+            }
+            return Err(err);
+        }
+    };
+    if resolved == root_path {
+        return Err("Cannot delete the project root".into());
+    }
+    Ok(resolved)
+}
+
+pub fn trash_entry_impl(root: &str, path: &str) -> Result<(), String> {
+    let target = validate_trash_target(root, path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+        autoreleasepool(|_pool| {
+            let path_string = NSString::from_str(&target.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&path_string);
+            let manager = NSFileManager::defaultManager();
+            manager
+                .trashItemAtURL_resultingItemURL_error(&url, None)
+                .map_err(|error| {
+                    format!(
+                        "Cannot move to Trash: {}",
+                        error.localizedDescription().to_string()
+                    )
+                })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        delete_entry_impl(root, path)
+    }
+}
+
 pub fn delete_entry_impl(root: &str, path: &str) -> Result<(), String> {
     let root_path = canonical_root(root)?;
     let target = resolve_entry(&root_path, path)?;
@@ -812,6 +862,11 @@ pub async fn rename_entry(root: String, old_path: String, new_name: String) -> R
 #[tauri::command]
 pub async fn delete_entry(root: String, path: String) -> Result<(), String> {
     blocking(move || delete_entry_impl(&root, &path)).await
+}
+
+#[tauri::command]
+pub async fn trash_entry(root: String, path: String) -> Result<(), String> {
+    blocking(move || trash_entry_impl(&root, &path)).await
 }
 
 #[tauri::command]
@@ -1416,6 +1471,38 @@ mod tests {
         let err = import_entries_impl(&[missing], &root, &root).unwrap_err();
         assert!(err.contains("Source path not found"));
         assert!(import_entries_impl(&[], &root, &root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_trash_target_accepts_items_and_rejects_root_and_traversal() {
+        let outer = tempfile::tempdir().unwrap();
+        let root_dir = outer.path().join("project");
+        fs::create_dir_all(root_dir.join("folder/nested")).unwrap();
+        write(&root_dir, "ok.txt", b"ok");
+        write(outer.path(), "secret.txt", b"secret");
+        let root = root_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let canonical_root_path = PathBuf::from(&root);
+        let secret = outer.path().join("secret.txt");
+
+        assert_eq!(
+            validate_trash_target(&root, &format!("{root}/ok.txt")).unwrap(),
+            canonical_root_path.join("ok.txt")
+        );
+        assert_eq!(
+            validate_trash_target(&root, &format!("{root}/folder")).unwrap(),
+            canonical_root_path.join("folder")
+        );
+
+        let root_err = validate_trash_target(&root, &root).unwrap_err();
+        assert_eq!(root_err, "Cannot delete the project root");
+        assert_eq!(
+            validate_trash_target(&root, "").unwrap_err(),
+            "Cannot delete the project root"
+        );
+
+        assert!(validate_trash_target(&root, secret.to_string_lossy().as_ref()).is_err());
+        assert!(validate_trash_target(&root, &format!("{root}/../secret.txt")).is_err());
+        assert!(validate_trash_target(&root, &format!("{root}/missing.txt")).is_err());
     }
 
     #[cfg(unix)]

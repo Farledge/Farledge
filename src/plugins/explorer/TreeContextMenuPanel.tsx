@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ClipboardPaste, Copy, FilePlus2, FolderPlus, RefreshCw } from 'lucide-react'
+import { ClipboardPaste, Copy, ExternalLink, FileCode, FilePlus2, FolderOpen, FolderPlus, Link2, Pencil, RefreshCw, Trash2 } from 'lucide-react'
 import { useCordis } from '../../core/hooks/useCordis'
 import {
   buildContextMenuActions,
@@ -16,6 +16,7 @@ export interface TreeContextMenuProps {
   y: number
   canPaste?: boolean
   copyCount?: number
+  isMac?: boolean
   scroller?: HTMLElement | null
   onAction: (actionId: TreeContextMenuActionId, target: TreeContextMenuTarget) => void
   onClose: () => void
@@ -24,8 +25,14 @@ export interface TreeContextMenuProps {
 const actionIcons: Record<TreeContextMenuIcon, typeof FilePlus2> = {
   'file-plus': FilePlus2,
   'folder-plus': FolderPlus,
+  'external-link': ExternalLink,
+  'folder-open': FolderOpen,
   copy: Copy,
   paste: ClipboardPaste,
+  link: Link2,
+  'file-code': FileCode,
+  pencil: Pencil,
+  trash: Trash2,
   refresh: RefreshCw,
 }
 
@@ -35,6 +42,7 @@ export function TreeContextMenu({
   y,
   canPaste = false,
   copyCount,
+  isMac = false,
   scroller = null,
   onAction,
   onClose,
@@ -43,8 +51,8 @@ export function TreeContextMenu({
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [position, setPosition] = useState({ x, y })
   const actions = useMemo(
-    () => buildContextMenuActions(target.kind, { canPaste, copyCount }),
-    [target.kind, canPaste, copyCount],
+    () => buildContextMenuActions(target.kind, { canPaste, copyCount, isMac }),
+    [target.kind, canPaste, copyCount, isMac],
   )
 
   const closeRef = useRef(onClose)
@@ -160,9 +168,17 @@ export function TreeContextMenu({
                 if (action.disabled) return
                 handleItemClick(action.id)
               }}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[calc(12px*var(--ui-scale,1))] text-text outline-none hover:bg-hover focus-visible:bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
+              className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[calc(12px*var(--ui-scale,1))] outline-none disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent ${
+                action.danger
+                  ? 'text-danger hover:bg-danger/15 focus-visible:bg-danger/15'
+                  : 'text-text hover:bg-hover focus-visible:bg-hover'
+              }`}
             >
-              <Icon size={13.5} strokeWidth={1.8} className="shrink-0 text-muted" />
+              <Icon
+                size={13.5}
+                strokeWidth={1.8}
+                className={`shrink-0 ${action.danger ? 'text-danger/90' : 'text-muted'}`}
+              />
               <span className="min-w-0 flex-1 truncate">{action.label}</span>
             </button>
           </div>

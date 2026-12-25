@@ -26,18 +26,20 @@ import type { DirEntry } from '../../core/ipc/fs'
 import {
   copyEntry,
   createEntry,
-  deleteEntry,
   importEntries,
   listDir,
+  openExternal,
   readClipboardFiles,
   renameEntry,
+  revealInFolder,
+  trashEntry,
   writeClipboardFiles,
 } from '../../core/ipc/fs'
 import { useCordis, useGit, useSettings, useTabs, useWorkspace } from '../../core/hooks/useCordis'
 import { confirmAction } from '../../core/dialog'
 import { explorerRowHeightFromUi } from '../../core/services/settings'
 import { basename, dirname } from '../../lib/format'
-import { formatFileRef } from '../../lib/contextFormat'
+import { copyToClipboard, formatFileRef } from '../../lib/contextFormat'
 import { isPathWithin } from '../../lib/path'
 import { CopyRefButton } from '../../components/CopyRefButton'
 import { fileIconSpec } from '../../components/FileIcon'
@@ -70,11 +72,13 @@ import {
   type TreeSelection,
 } from './treeSelection'
 import { TreeContextMenu } from './TreeContextMenuPanel'
-import type {
-  ExplorerClipboardItem,
-  TreeContextMenuActionId,
-  TreeContextMenuState,
-  TreeContextMenuTarget,
+import {
+  filterOutNestedPaths,
+  toRelativeProjectPath,
+  type ExplorerClipboardItem,
+  type TreeContextMenuActionId,
+  type TreeContextMenuState,
+  type TreeContextMenuTarget,
 } from './treeContextMenu'
 import { VirtualRows } from './VirtualRows'
 
@@ -571,6 +575,22 @@ export function ExplorerView() {
     )
   }
 
+  const orderedTargetPaths = (target: TreeContextMenuTarget): string[] => {
+    if (target.kind === 'project') return [target.dir]
+    const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+    if (
+      hasSelectedPath(selection, target.projectRoot, targetPath) &&
+      selection.paths.length > 1
+    ) {
+      return getOrderedSelectedPaths(
+        selection,
+        target.projectRoot,
+        visibleEntryPaths(target.projectRoot),
+      )
+    }
+    return [targetPath]
+  }
+
   const openContextMenu = (
     event: ReactMouseEvent<HTMLDivElement>,
     target: TreeContextMenuTarget,
@@ -678,6 +698,58 @@ export function ExplorerView() {
     actionId: TreeContextMenuActionId,
     target: TreeContextMenuTarget,
   ) => {
+    if (actionId === 'open-external') {
+      if (target.kind !== 'file') return
+      void openExternal(target.projectRoot, target.entry.path).catch((reason) =>
+        setActionError(errorText(reason)),
+      )
+      return
+    }
+    if (actionId === 'reveal') {
+      const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+      void revealInFolder(target.projectRoot, targetPath).catch((reason) =>
+        setActionError(errorText(reason)),
+      )
+      return
+    }
+    if (actionId === 'copy-path' || actionId === 'copy-relative-path') {
+      const paths = orderedTargetPaths(target)
+      const copiedPaths =
+        actionId === 'copy-relative-path'
+          ? paths.map((path) => toRelativeProjectPath(target.projectRoot, path))
+          : paths
+      void copyToClipboard(copiedPaths.join('\n')).then((ok) => {
+        ctx.tabs.showNotice(
+          !ok
+            ? 'Could not copy to clipboard'
+            : copiedPaths.length === 1
+              ? 'Copied path'
+              : `Copied ${copiedPaths.length} paths`,
+        )
+      })
+      return
+    }
+    if (actionId === 'rename') {
+      if (target.kind === 'project') return
+      const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+      setCreating(null)
+      setActionError(null)
+      setRenaming({ projectRoot: target.projectRoot, path: targetPath })
+      return
+    }
+    if (actionId === 'trash') {
+      if (target.kind === 'project') return
+      const targetPath = target.kind === 'file' ? target.entry.path : target.dir
+      const items =
+        hasSelectedPath(selection, target.projectRoot, targetPath) &&
+        selection.paths.length > 1
+          ? selectedItemsForCopy(target.projectRoot)
+          : target.kind === 'file'
+            ? [target.entry]
+            : [{ path: target.dir, name: basename(target.dir), isDir: true }]
+      void handleTrashItems(target.projectRoot, items)
+      return
+    }
     if (actionId === 'copy') {
       if (target.kind === 'project') return
       const targetPath = target.kind === 'file' ? target.entry.path : target.dir
@@ -791,60 +863,113 @@ export function ExplorerView() {
     }
   }
 
-  const handleDelete = async (projectRoot: string, entry: DirEntry) => {
-    const isTree = entry.isDir
-    const message = isTree
-      ? `Delete folder "${entry.name}" and everything inside it? This cannot be undone.`
-      : `Delete "${entry.name}"? This cannot be undone.`
-    if (!(await confirmAction(message, { title: 'Delete', danger: true }))) return
-    if (
-      ctx.tabs.hasDirtyTabsUnder(entry.path, projectRoot) &&
-      !(await confirmAction('Open tabs inside this item have unsaved changes. Delete anyway?', {
-        title: 'Delete',
-        danger: true,
-        okLabel: 'Delete Anyway',
-      }))
-    ) {
-      return
+  const handleTrashItems = async (
+    projectRoot: string,
+    items: Pick<DirEntry, 'path' | 'name' | 'isDir'>[],
+  ) => {
+    const byPath = new Map(items.map((item) => [item.path, item] as const))
+    const topLevel = filterOutNestedPaths(
+      items.map((item) => item.path),
+      isPathWithin,
+    )
+      .map((path) => byPath.get(path))
+      .filter((item): item is Pick<DirEntry, 'path' | 'name' | 'isDir'> => Boolean(item))
+    const first = topLevel[0]
+    if (!first) return
+
+    const isMac = isMacPlatform()
+    const message = isMac
+      ? topLevel.length === 1
+        ? `Move "${first.name}" to Trash?`
+        : `Move ${topLevel.length} items to Trash?`
+      : topLevel.length === 1
+        ? first.isDir
+          ? `Delete folder "${first.name}" and everything inside it? This cannot be undone.`
+          : `Delete "${first.name}"? This cannot be undone.`
+        : `Delete ${topLevel.length} items? This cannot be undone.`
+    const confirmed = await confirmAction(
+      message,
+      isMac
+        ? { title: 'Move to Trash', okLabel: 'Move to Trash', danger: false }
+        : { title: 'Delete', danger: true },
+    )
+    if (!confirmed) return
+
+    if (topLevel.some((item) => ctx.tabs.hasDirtyTabsUnder(item.path, projectRoot))) {
+      const ok = await confirmAction(
+        'Open tabs inside the selected items have unsaved changes. Delete anyway?',
+        {
+          title: isMac ? 'Move to Trash' : 'Delete',
+          danger: true,
+          okLabel: isMac ? 'Move Anyway' : 'Delete Anyway',
+        },
+      )
+      if (!ok) return
     }
-    try {
-      await deleteEntry(projectRoot, entry.path)
-      await ctx.tabs.closeTabsUnder(entry.path, true, projectRoot)
-      setActionError(null)
+
+    const parentsToReload = new Set<string>()
+    const succeeded: Pick<DirEntry, 'path' | 'name' | 'isDir'>[] = []
+    let failed = false
+    for (const item of topLevel) {
+      try {
+        await trashEntry(projectRoot, item.path)
+        await ctx.tabs.closeTabsUnder(item.path, true, projectRoot)
+      } catch (reason) {
+        failed = true
+        setActionError(errorText(reason))
+        continue
+      }
+      succeeded.push(item)
+      parentsToReload.add(dirname(item.path))
       setSelection((current) =>
-        pruneSelectionUnder(current, projectRoot, entry.path, isPathWithin),
+        pruneSelectionUnder(current, projectRoot, item.path, isPathWithin),
       )
       setRenaming((current) =>
-        current && current.projectRoot === projectRoot && current.path === entry.path
+        current &&
+        current.projectRoot === projectRoot &&
+        isPathWithin(current.path, item.path)
           ? null
           : current,
       )
-
       const cache = projectTrees.get(projectRoot)
       if (cache) {
         for (const dir of [...cache.expanded]) {
-          if (isPathWithin(dir, entry.path)) cache.expanded.delete(dir)
+          if (isPathWithin(dir, item.path)) cache.expanded.delete(dir)
         }
         const nextDirs: Record<string, DirState> = {}
         for (const [key, value] of Object.entries(cache.dirs)) {
-          if (isPathWithin(key, entry.path)) continue
+          if (isPathWithin(key, item.path)) continue
           nextDirs[key] = value
         }
         cache.dirs = nextDirs
         for (const key of [...cache.tokens.keys()]) {
-          if (isPathWithin(key, entry.path)) cache.tokens.delete(key)
+          if (isPathWithin(key, item.path)) cache.tokens.delete(key)
         }
         for (const key of [...cache.staleDirs]) {
-          if (isPathWithin(key, entry.path)) cache.staleDirs.delete(key)
+          if (isPathWithin(key, item.path)) cache.staleDirs.delete(key)
         }
-        if (cache.selectedDir && isPathWithin(cache.selectedDir, entry.path)) {
-          cache.selectedDir = dirname(entry.path)
+        if (cache.selectedDir && isPathWithin(cache.selectedDir, item.path)) {
+          cache.selectedDir = dirname(item.path)
         }
-        bump()
       }
-      void loadDir(projectRoot, dirname(entry.path))
-    } catch (reason) {
-      setActionError(errorText(reason))
+    }
+
+    for (const dir of parentsToReload) void loadDir(projectRoot, dir)
+    bump()
+    if (succeeded.length > 0) {
+      if (!failed) setActionError(null)
+      const done = succeeded[0]
+      if (done) {
+        ctx.tabs.showNotice(
+          isMac
+            ? succeeded.length === 1
+              ? `Moved "${done.name}" to Trash`
+              : `Moved ${succeeded.length} items to Trash`
+            : succeeded.length === 1
+              ? `Deleted "${done.name}"`
+              : `Deleted ${succeeded.length} items`,
+        )
+      }
     }
   }
 
@@ -951,7 +1076,45 @@ export function ExplorerView() {
             else openFile(projectRoot, entry)
             return
           }
-          if (event.target !== event.currentTarget || !clipboardModifierPressed(event)) return
+          if (event.target !== event.currentTarget) return
+          const isMac = isMacPlatform()
+          if (
+            event.key === 'F2' &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            !event.altKey
+          ) {
+            event.preventDefault()
+            event.stopPropagation()
+            setCreating(null)
+            setActionError(null)
+            setRenaming({ projectRoot, path: entry.path })
+            return
+          }
+          const isTrashKey = isMac
+            ? event.metaKey &&
+              !event.ctrlKey &&
+              !event.shiftKey &&
+              !event.altKey &&
+              event.key === 'Backspace'
+            : !event.metaKey &&
+              !event.ctrlKey &&
+              !event.shiftKey &&
+              !event.altKey &&
+              event.key === 'Delete'
+          if (isTrashKey) {
+            event.preventDefault()
+            event.stopPropagation()
+            const items =
+              hasSelectedPath(selection, projectRoot, entry.path) &&
+              selection.paths.length > 1
+                ? selectedItemsForCopy(projectRoot)
+                : [entry]
+            void handleTrashItems(projectRoot, items)
+            return
+          }
+          if (!clipboardModifierPressed(event)) return
           const key = event.key.toLowerCase()
           if (key === 'c') {
             event.preventDefault()
@@ -1037,11 +1200,11 @@ export function ExplorerView() {
           </button>
           <button
             type="button"
-            title={`Delete ${entry.name}`}
+            title={isMacPlatform() ? `Move ${entry.name} to Trash` : `Delete ${entry.name}`}
             className="icon-button h-5 w-5 hover:bg-danger/15 hover:text-danger"
             onClick={(event) => {
               event.stopPropagation()
-              void handleDelete(projectRoot, entry)
+              void handleTrashItems(projectRoot, [entry])
             }}
           >
             <Trash2 size={11} />
@@ -1363,6 +1526,7 @@ export function ExplorerView() {
           y={contextMenu.y}
           canPaste={clipboard.length > 0 || systemHasFiles}
           copyCount={contextMenuCopyCount}
+          isMac={isMacPlatform()}
           scroller={scroller}
           onAction={handleContextMenuAction}
           onClose={closeContextMenu}

@@ -26,6 +26,7 @@ pub fn run() {
             commands::fs::create_entry,
             commands::fs::rename_entry,
             commands::fs::delete_entry,
+            commands::fs::trash_entry,
             commands::fs::copy_entry,
             commands::fs::import_entries,
             commands::clipboard::write_clipboard_files,

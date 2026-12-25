@@ -111,6 +111,10 @@ export function deleteEntry(root: string, path: string): Promise<void> {
   return invoke<void>('delete_entry', { root, path })
 }
 
+export function trashEntry(root: string, path: string): Promise<void> {
+  return invoke<void>('trash_entry', { root, path })
+}
+
 export function watchProject(root: string): Promise<string> {
   return invoke<string>('watch_project', { root })
 }
