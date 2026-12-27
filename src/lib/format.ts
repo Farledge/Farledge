@@ -46,9 +46,15 @@ export function formatRelativeTime(ms: number): string {
 
 export { basename, dirname } from './path'
 
+/** True when running on macOS (checks both userAgent and platform). */
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /mac/i.test(navigator.userAgent) || /mac/i.test(navigator.platform ?? '')
+}
+
 /** Shortcut label formatted for the current platform (e.g. ⌘S vs Ctrl+S). */
 export function shortcutLabel(shortcut: string): string {
-  const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent)
+  const isMac = isMacPlatform()
   const keyMap: Record<string, string> = {
     mod: isMac ? '⌘' : 'Ctrl',
     shift: isMac ? '⇧' : 'Shift',

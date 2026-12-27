@@ -1,4 +1,5 @@
 import { Service, type Context, type Disposable } from 'cordis'
+import { isMacPlatform } from '../../lib/format'
 
 export interface CommandDef {
   id: string
@@ -12,11 +13,6 @@ export interface CommandSnapshotItem {
   id: string
   title: string
   shortcut?: string
-}
-
-function isMacPlatform(): boolean {
-  if (typeof navigator === 'undefined') return false
-  return /mac/i.test(navigator.userAgent) || /mac/i.test(navigator.platform ?? '')
 }
 
 /** Commands that stay active even while keyboard focus is inside xterm. */

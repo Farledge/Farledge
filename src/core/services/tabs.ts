@@ -1111,71 +1111,251 @@ export class TabService extends Service {
     }
   }
 
+  private async closeTabIdsInPane(
+    root: string,
+    paneId: string,
+    resolveIds: (pane: TabPaneState) => string[],
+    options: {
+      confirmMessage: string
+      okLabel: string
+      anchorTabId?: string
+      keepTabId?: string
+      collapseIfEmpty?: boolean
+    },
+  ): Promise<void> {
+    const initialBucket = this.buckets.get(root)
+    const initialPane = initialBucket?.panes.get(paneId)
+    if (!initialBucket || !initialPane) return
+    const targetIds = resolveIds(initialPane)
+    if (targetIds.length === 0) return
+
+    const approvedIds = new Set(targetIds)
+    const approvedDirtyIds = new Set<string>()
+    for (const tab of initialBucket.tabs) {
+      if (
+        tab.dirty &&
+        approvedIds.has(tab.id) &&
+        !this.isTabInOtherPane(initialBucket, tab.id, paneId)
+      ) {
+        approvedDirtyIds.add(tab.id)
+      }
+    }
+    const hadPrompt = approvedDirtyIds.size > 0
+    if (hadPrompt) {
+      const ok = await confirmAction(options.confirmMessage, {
+        title: 'Unsaved Changes',
+        okLabel: options.okLabel,
+      })
+      if (!ok) return
+    }
+
+    // Re-validate state after async dialog; never close tabs added or dirtied mid-prompt.
+    const latestBucket = this.buckets.get(root)
+    const latestPane = latestBucket?.panes.get(paneId)
+    if (!latestBucket || !latestPane) return
+    if (options.anchorTabId && !latestPane.tabIds.includes(options.anchorTabId)) return
+    const latestIds = resolveIds(latestPane).filter((targetId) => {
+      if (!approvedIds.has(targetId)) return false
+      if (!hadPrompt) return true
+      if (this.isTabInOtherPane(latestBucket, targetId, paneId)) return true
+      const tab = latestBucket.tabs.find((item) => item.id === targetId)
+      return !tab?.dirty || approvedDirtyIds.has(targetId)
+    })
+    if (latestIds.length === 0) return
+
+    for (const targetId of latestIds) {
+      this.removeTabFromPane(latestBucket, latestPane, targetId)
+      if (!this.isTabInOtherPane(latestBucket, targetId, latestPane.id)) {
+        this.removeTabCompletely(latestBucket, targetId)
+      }
+    }
+    if (options.keepTabId && latestPane.tabIds.includes(options.keepTabId)) {
+      latestPane.activeTabId = options.keepTabId
+      latestBucket.activePaneId = latestPane.id
+    }
+    if (options.collapseIfEmpty) {
+      this.collapsePaneIfEmpty(latestBucket, latestPane.id)
+    }
+    this.commit()
+  }
+
+  private async closeTabIdsInBucket(
+    root: string,
+    resolveIds: (bucket: ProjectTabBucket) => string[],
+    options: {
+      confirmMessage: string
+      okLabel: string
+      keepTabId?: string
+    },
+  ): Promise<void> {
+    const initialBucket = this.buckets.get(root)
+    if (!initialBucket) return
+    const targetIds = resolveIds(initialBucket)
+    if (targetIds.length === 0) return
+
+    const approvedIds = new Set(targetIds)
+    const approvedDirtyIds = new Set<string>()
+    for (const tab of initialBucket.tabs) {
+      if (tab.dirty && approvedIds.has(tab.id)) {
+        approvedDirtyIds.add(tab.id)
+      }
+    }
+    const hadPrompt = approvedDirtyIds.size > 0
+    if (hadPrompt) {
+      const ok = await confirmAction(options.confirmMessage, {
+        title: 'Unsaved Changes',
+        okLabel: options.okLabel,
+      })
+      if (!ok) return
+    }
+
+    // Re-validate state after async dialog; never close tabs added or dirtied mid-prompt.
+    const latestBucket = this.buckets.get(root)
+    if (!latestBucket) return
+    if (options.keepTabId && !latestBucket.tabs.some((tab) => tab.id === options.keepTabId)) {
+      return
+    }
+    const latestIds = resolveIds(latestBucket).filter((targetId) => {
+      if (!approvedIds.has(targetId)) return false
+      if (!hadPrompt) return true
+      const tab = latestBucket.tabs.find((item) => item.id === targetId)
+      return !tab?.dirty || approvedDirtyIds.has(targetId)
+    })
+    if (latestIds.length === 0) return
+
+    for (const targetId of latestIds) {
+      this.removeTabCompletely(latestBucket, targetId)
+    }
+    for (const pane of [...latestBucket.panes.values()]) {
+      for (const targetId of latestIds) {
+        this.removeTabFromPane(latestBucket, pane, targetId)
+      }
+      this.collapsePaneIfEmpty(latestBucket, pane.id)
+    }
+    if (options.keepTabId) {
+      const holder = this.findPaneHoldingTab(latestBucket, options.keepTabId)
+      if (holder) {
+        holder.activeTabId = options.keepTabId
+        latestBucket.activePaneId = holder.id
+      }
+    }
+    this.commit()
+  }
+
+  private resolveExplicitPane(
+    bucket: ProjectTabBucket,
+    id: string,
+    paneId?: string,
+  ): TabPaneState | undefined {
+    if (paneId !== undefined) {
+      const explicit = bucket.panes.get(paneId)
+      return explicit?.tabIds.includes(id) ? explicit : undefined
+    }
+    return this.findPaneHoldingTab(bucket, id)
+  }
+
   async closeOthers(id: string, root?: string, paneId?: string): Promise<void> {
     const located = this.locateTab(id, root)
     if (!located) return
     const { bucket } = located
-    const targetPane = paneId ? bucket.panes.get(paneId) : undefined
 
-    if (targetPane) {
-      if (!targetPane.tabIds.includes(id)) return
-      const otherIds = targetPane.tabIds.filter((item) => item !== id)
-      if (otherIds.length === 0) return
-      const uniqueOtherTabs = bucket.tabs.filter(
-        (tab) => otherIds.includes(tab.id) && !this.isTabInOtherPane(bucket, tab.id, targetPane.id),
-      )
-      if (uniqueOtherTabs.some((tab) => tab.dirty)) {
-        const ok = await confirmAction('Close other tabs and discard unsaved changes?', {
-          title: 'Unsaved Changes',
+    if (paneId !== undefined) {
+      const targetPane = this.resolveExplicitPane(bucket, id, paneId)
+      if (!targetPane) return
+      await this.closeTabIdsInPane(
+        located.root,
+        targetPane.id,
+        (pane) => (pane.tabIds.includes(id) ? pane.tabIds.filter((item) => item !== id) : []),
+        {
+          confirmMessage: 'Close other tabs and discard unsaved changes?',
           okLabel: 'Close Others',
-        })
-        if (!ok) return
-      }
-      // Re-validate state after async dialog.
-      const latestBucket = this.buckets.get(located.root)
-      const latestPane = latestBucket?.panes.get(paneId!)
-      if (!latestBucket || !latestPane || !latestPane.tabIds.includes(id)) return
-      const latestOthers = latestPane.tabIds.filter((item) => item !== id)
-      for (const otherId of latestOthers) {
-        this.removeTabFromPane(latestBucket, latestPane, otherId)
-        if (!this.isTabInOtherPane(latestBucket, otherId, latestPane.id)) {
-          this.removeTabCompletely(latestBucket, otherId)
-        }
-      }
-      latestPane.activeTabId = id
-      latestBucket.activePaneId = latestPane.id
-      this.commit()
+          anchorTabId: id,
+          keepTabId: id,
+        },
+      )
       return
     }
 
-    const others = bucket.tabs.filter((tab) => tab.id !== id)
-    if (others.length === 0) return
-    if (others.some((tab) => tab.dirty)) {
-      const ok = await confirmAction('Close other tabs and discard unsaved changes?', {
-        title: 'Unsaved Changes',
+    await this.closeTabIdsInBucket(
+      located.root,
+      (latestBucket) =>
+        latestBucket.tabs.filter((tab) => tab.id !== id).map((tab) => tab.id),
+      {
+        confirmMessage: 'Close other tabs and discard unsaved changes?',
         okLabel: 'Close Others',
-      })
-      if (!ok) return
+        keepTabId: id,
+      },
+    )
+  }
+
+  async closeLeft(id: string, root?: string, paneId?: string): Promise<void> {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    const targetPane = this.resolveExplicitPane(located.bucket, id, paneId)
+    if (!targetPane) return
+    await this.closeTabIdsInPane(
+      located.root,
+      targetPane.id,
+      (pane) => {
+        const index = pane.tabIds.indexOf(id)
+        return index > 0 ? pane.tabIds.slice(0, index) : []
+      },
+      {
+        confirmMessage: 'Close tabs to the left and discard unsaved changes?',
+        okLabel: 'Close to the Left',
+        anchorTabId: id,
+      },
+    )
+  }
+
+  async closeRight(id: string, root?: string, paneId?: string): Promise<void> {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    const targetPane = this.resolveExplicitPane(located.bucket, id, paneId)
+    if (!targetPane) return
+    await this.closeTabIdsInPane(
+      located.root,
+      targetPane.id,
+      (pane) => {
+        const index = pane.tabIds.indexOf(id)
+        return index >= 0 && index < pane.tabIds.length - 1 ? pane.tabIds.slice(index + 1) : []
+      },
+      {
+        confirmMessage: 'Close tabs to the right and discard unsaved changes?',
+        okLabel: 'Close to the Right',
+        anchorTabId: id,
+      },
+    )
+  }
+
+  async closeAll(root?: string, paneId?: string): Promise<void> {
+    const targetRoot = root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!targetRoot || !bucket) return
+
+    if (paneId !== undefined) {
+      if (!bucket.panes.has(paneId)) return
+      await this.closeTabIdsInPane(
+        targetRoot,
+        paneId,
+        (pane) => [...pane.tabIds],
+        {
+          confirmMessage: 'Close all tabs and discard unsaved changes?',
+          okLabel: 'Close All',
+          collapseIfEmpty: true,
+        },
+      )
+      return
     }
-    // Re-validate state after async dialog.
-    const latestBucket = this.buckets.get(located.root)
-    if (!latestBucket || !latestBucket.tabs.some((tab) => tab.id === id)) return
-    const latestOthers = latestBucket.tabs.filter((tab) => tab.id !== id)
-    for (const tab of latestOthers) {
-      this.removeTabCompletely(latestBucket, tab.id)
-    }
-    for (const pane of [...latestBucket.panes.values()]) {
-      for (const tab of latestOthers) {
-        this.removeTabFromPane(latestBucket, pane, tab.id)
-      }
-      this.collapsePaneIfEmpty(latestBucket, pane.id)
-    }
-    const holder = this.findPaneHoldingTab(latestBucket, id)
-    if (holder) {
-      holder.activeTabId = id
-      latestBucket.activePaneId = holder.id
-    }
-    this.commit()
+
+    await this.closeTabIdsInBucket(
+      targetRoot,
+      (latestBucket) => latestBucket.tabs.map((tab) => tab.id),
+      {
+        confirmMessage: 'Close all tabs and discard unsaved changes?',
+        okLabel: 'Close All',
+      },
+    )
   }
 
   /** Close every tab at or below `pathPrefix` in the target project (after delete / rename). */

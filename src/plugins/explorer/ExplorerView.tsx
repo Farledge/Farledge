@@ -38,7 +38,7 @@ import {
 import { useCordis, useGit, useSettings, useTabs, useWorkspace } from '../../core/hooks/useCordis'
 import { confirmAction } from '../../core/dialog'
 import { explorerRowHeightFromUi } from '../../core/services/settings'
-import { basename, dirname } from '../../lib/format'
+import { basename, dirname, isMacPlatform } from '../../lib/format'
 import { copyToClipboard, formatFileRef } from '../../lib/contextFormat'
 import { isPathWithin } from '../../lib/path'
 import { CopyRefButton } from '../../components/CopyRefButton'
@@ -90,11 +90,6 @@ let lastClipboard: ExplorerClipboardItem[] = []
 
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
-}
-
-function isMacPlatform(): boolean {
-  if (typeof navigator === 'undefined') return false
-  return /mac/i.test(navigator.userAgent) || /mac/i.test(navigator.platform ?? '')
 }
 
 function clipboardModifierPressed(event: ReactKeyboardEvent<HTMLElement>): boolean {

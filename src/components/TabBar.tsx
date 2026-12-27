@@ -1,9 +1,14 @@
-import type { MouseEvent, PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { BookOpen, Columns2, Pencil, Rows2, Save, X } from 'lucide-react'
+import { confirmAction } from '../core/dialog'
 import { useCordis } from '../core/hooks/useCordis'
+import { openExternal, revealInFolder } from '../core/ipc/fs'
 import type { PaneSnapshot, Tab, TabBadgeTone } from '../core/services/tabs'
-import { shortcutLabel } from '../lib/format'
+import { copyToClipboard, formatFileRef } from '../lib/contextFormat'
+import { isMacPlatform, shortcutLabel } from '../lib/format'
 import { fileIconSpec } from './FileIcon'
+import { TabContextMenu } from './TabContextMenuPanel'
+import type { TabContextMenuActionId } from './tabContextMenu'
 import {
   DRAG_THRESHOLD_PX,
   dropZoneToSplit,
@@ -12,6 +17,16 @@ import {
   setTabDrag,
   useTabDrag,
 } from './tabDrag'
+
+function errorText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason)
+}
+
+interface TabContextMenuState {
+  tabId: string
+  x: number
+  y: number
+}
 
 const BADGE_TONES: Record<TabBadgeTone, string> = {
   accent: 'bg-accent/15 text-accent',
@@ -31,6 +46,8 @@ export interface TabBarProps {
 export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
   const ctx = useCordis()
   const drag = useTabDrag()
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null)
   const activeTab = pane.tabs.find((tab) => tab.id === pane.activeTabId)
   const handler = activeTab ? ctx.fileHandlers.get(activeTab.handlerId) : undefined
 
@@ -39,10 +56,107 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
       ? drag.hoverTarget.insertIndex
       : null
 
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null)
+  }, [])
+
   const handleAuxClick = (event: MouseEvent, tab: Tab) => {
     if (event.button !== 1) return
     event.preventDefault()
     void ctx.tabs.closeTab(tab.id, false, tab.root, paneId)
+  }
+
+  const handleTabContextMenu = (event: MouseEvent, tab: Tab) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setContextMenu({ tabId: tab.id, x: event.clientX, y: event.clientY })
+  }
+
+  const contextMenuTabIndex = contextMenu
+    ? pane.tabs.findIndex((item) => item.id === contextMenu.tabId)
+    : -1
+  const contextMenuTab = contextMenuTabIndex >= 0 ? pane.tabs[contextMenuTabIndex] : undefined
+  const contextMenuHandler = contextMenuTab
+    ? ctx.fileHandlers.get(contextMenuTab.handlerId)
+    : undefined
+  const contextMenuIsFile = contextMenuTab
+    ? contextMenuTab.kind === 'file' && contextMenuHandler?.isFile !== false
+    : false
+
+  const handleContextMenuAction = (actionId: TabContextMenuActionId, tab: Tab) => {
+    if (actionId === 'close') {
+      void ctx.tabs.closeTab(tab.id, false, tab.root, paneId)
+      return
+    }
+    if (actionId === 'close-others') {
+      void ctx.tabs.closeOthers(tab.id, tab.root, paneId)
+      return
+    }
+    if (actionId === 'close-left') {
+      void ctx.tabs.closeLeft(tab.id, tab.root, paneId)
+      return
+    }
+    if (actionId === 'close-right') {
+      void ctx.tabs.closeRight(tab.id, tab.root, paneId)
+      return
+    }
+    if (actionId === 'close-all') {
+      void ctx.tabs.closeAll(tab.root, paneId)
+      return
+    }
+    if (actionId === 'split-right') {
+      ctx.tabs.splitPane('horizontal', { paneId, tabId: tab.id, root: tab.root, mode: 'duplicate' })
+      return
+    }
+    if (actionId === 'split-down') {
+      ctx.tabs.splitPane('vertical', { paneId, tabId: tab.id, root: tab.root, mode: 'duplicate' })
+      return
+    }
+    if (actionId === 'copy-path') {
+      void copyToClipboard(tab.path).then((ok) => {
+        ctx.tabs.showNotice(ok ? 'Copied path' : 'Could not copy to clipboard')
+      })
+      return
+    }
+    if (actionId === 'copy-relative-path') {
+      void copyToClipboard(tab.relativePath).then((ok) => {
+        ctx.tabs.showNotice(ok ? 'Copied relative path' : 'Could not copy to clipboard')
+      })
+      return
+    }
+    if (actionId === 'copy-reference') {
+      const ref = formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
+      void copyToClipboard(ref).then((ok) => {
+        ctx.tabs.showNotice(ok ? `Copied ${ref}` : 'Could not copy to clipboard')
+      })
+      return
+    }
+    if (actionId === 'reveal') {
+      void revealInFolder(tab.root, tab.path).catch((reason) => {
+        ctx.tabs.showNotice(errorText(reason))
+      })
+      return
+    }
+    if (actionId === 'open-external') {
+      void openExternal(tab.root, tab.path).catch((reason) => {
+        ctx.tabs.showNotice(errorText(reason))
+      })
+      return
+    }
+    if (actionId === 'reload') {
+      if (tab.dirty) {
+        void confirmAction(`Discard unsaved changes and reload "${tab.name}" from disk?`, {
+          title: 'Unsaved Changes',
+          okLabel: 'Discard & Reload',
+          cancelLabel: 'Keep Open',
+          danger: true,
+        }).then((ok) => {
+          if (ok) ctx.tabs.reloadTab(tab.id, tab.root)
+        })
+        return
+      }
+      ctx.tabs.reloadTab(tab.id, tab.root)
+    }
   }
 
   const handleTabPointerDown = (event: ReactPointerEvent<HTMLDivElement>, tab: Tab) => {
@@ -87,6 +201,7 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
       if (!dragging) {
         if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
         dragging = true
+        setContextMenu(null)
         document.body.style.userSelect = 'none'
       }
       const hoverTarget = findDropTargetAt(moveEvent.clientX, moveEvent.clientY)
@@ -119,6 +234,7 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
   return (
     <div
       data-farledge-tabbar={paneId}
+      onContextMenu={(event) => event.preventDefault()}
       className={`flex h-10 shrink-0 items-stretch border-b border-border transition-colors ${
         isSplit && isActivePane ? 'bg-panel/75' : 'bg-panel/50'
       }`}
@@ -128,7 +244,10 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
           No file open
         </div>
       ) : (
-        <div className="no-scrollbar relative flex min-w-0 flex-1 items-stretch overflow-x-auto">
+        <div
+          ref={scrollerRef}
+          className="no-scrollbar relative flex min-w-0 flex-1 items-stretch overflow-x-auto"
+        >
           {pane.tabs.map((tab, index) => {
             const tabHandler = ctx.fileHandlers.get(tab.handlerId)
             const fileSpec = fileIconSpec(tab.name, tab.extension, false)
@@ -150,6 +269,7 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
                 title={tab.tooltip ?? tab.relativePath}
                 onClick={() => ctx.tabs.setActive(tab.id, tab.root, paneId)}
                 onAuxClick={(event) => handleAuxClick(event, tab)}
+                onContextMenu={(event) => handleTabContextMenu(event, tab)}
                 onPointerDown={(event) => handleTabPointerDown(event, tab)}
                 className={`group relative flex h-full min-w-[112px] max-w-[240px] shrink-0 cursor-default items-center gap-1.5 border-r border-border pr-1.5 pl-3 text-[calc(12.5px*var(--ui-scale,1))] transition-colors ${
                   isActive
@@ -291,6 +411,22 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
           </button>
         )}
       </div>
+
+      {contextMenu && contextMenuTab && (
+        <TabContextMenu
+          projectRoot={contextMenuTab.root}
+          tabIndex={contextMenuTabIndex}
+          tabCount={pane.tabs.length}
+          isFile={contextMenuIsFile}
+          isMac={isMacPlatform()}
+          isActive={isActivePane && contextMenuTab.id === pane.activeTabId}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          scroller={scrollerRef.current}
+          onAction={(actionId) => handleContextMenuAction(actionId, contextMenuTab)}
+          onClose={closeContextMenu}
+        />
+      )}
     </div>
   )
 }

@@ -1067,4 +1067,135 @@ describe('TabService split panes', () => {
     service.focusAdjacentPane(-1)
     expect(service.getSnapshot().activePaneId).toBe(rightPaneId)
   })
+
+  it('closes tabs to the left and right within the target pane and preserves dirty prompts', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    const c = openTextTab('/repo', 'src/c.ts')
+    const d = openTextTab('/repo', 'src/d.ts')
+    const paneId = service.getSnapshot().activePaneId
+
+    service.setDraft(a.id, 'dirty a', '/repo')
+    service.setDirty(a.id, true, '/repo')
+    service.setDraft(d.id, 'dirty d', '/repo')
+    service.setDirty(d.id, true, '/repo')
+
+    mockedConfirmAction.mockResolvedValueOnce(false)
+    await service.closeLeft(c.id, '/repo', paneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([a.id, b.id, c.id, d.id])
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    await service.closeLeft(c.id, '/repo', paneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([c.id, d.id])
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    await service.closeRight(c.id, '/repo', paneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([c.id])
+  })
+
+  it('closes all tabs in a pane without prompting for shared dirty tabs and collapses empty split panes', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    service.setDraft(a.id, 'dirty a', '/repo')
+    service.setDirty(a.id, true, '/repo')
+
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: a.id, mode: 'duplicate' })!
+
+    mockedConfirmAction.mockClear()
+    await service.closeAll('/repo', rightPaneId)
+    expect(mockedConfirmAction).not.toHaveBeenCalled()
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().activePaneId).toBe(leftPaneId)
+    expect(service.getTab(a.id, '/repo')?.dirty).toBe(true)
+
+    mockedConfirmAction.mockResolvedValueOnce(false)
+    await service.closeAll('/repo', leftPaneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([a.id, b.id])
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    await service.closeAll('/repo', leftPaneId)
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().panes[0].tabs).toEqual([])
+    expect(service.getSnapshot().tabs).toEqual([])
+  })
+
+  it('ignores stale or deleted paneId in closeOthers, closeLeft, and closeRight', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    const c = openTextTab('/repo', 'src/c.ts')
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: b.id, mode: 'move' })!
+
+    await service.closeOthers(b.id, '/repo', 'deleted-pane')
+    await service.closeLeft(b.id, '/repo', leftPaneId)
+    await service.closeRight(b.id, '/repo', leftPaneId)
+
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([a.id, c.id])
+    expect(service.getSnapshot().panes[1].tabs.map((t) => t.id)).toEqual([b.id])
+    expect(rightPaneId).not.toBe(leftPaneId)
+  })
+
+  it('skips confirm for shared dirty tabs in closeLeft/closeRight and protects tabs added or dirtied mid-prompt', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    const c = openTextTab('/repo', 'src/c.ts')
+    service.setDraft(a.id, 'dirty a', '/repo')
+    service.setDirty(a.id, true, '/repo')
+
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: a.id, mode: 'duplicate' })!
+
+    // Shared dirty tab `a` is kept in right pane, so closeLeft in left pane must not prompt.
+    mockedConfirmAction.mockClear()
+    await service.closeLeft(b.id, '/repo', leftPaneId)
+    expect(mockedConfirmAction).not.toHaveBeenCalled()
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([b.id, c.id])
+    expect(service.getSnapshot().panes[1].tabs.map((t) => t.id)).toEqual([a.id])
+    expect(service.getTab(a.id, '/repo')?.dirty).toBe(true)
+
+    // Move `a` back to left pane; while confirming closeRight(b), `c` stays dirty (approved)
+    // while a newly opened tab `d` in the left pane must NOT be silently closed.
+    service.setDraft(c.id, 'dirty c', '/repo')
+    service.setDirty(c.id, true, '/repo')
+    let newlyOpenedId = ''
+    mockedConfirmAction.mockImplementationOnce(async () => {
+      newlyOpenedId = service.openFile('/repo', makeEntry('/repo', 'src/d.ts'), leftPaneId)!
+      return true
+    })
+    await service.closeRight(b.id, '/repo', leftPaneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([b.id, newlyOpenedId])
+
+    // A clean tab that turns dirty while the dialog is open must also be kept.
+    const eId = service.openFile('/repo', makeEntry('/repo', 'src/e.ts'), leftPaneId)!
+    const fId = service.openFile('/repo', makeEntry('/repo', 'src/f.ts'), leftPaneId)!
+    service.setDraft(eId, 'dirty e', '/repo')
+    service.setDirty(eId, true, '/repo')
+    mockedConfirmAction.mockImplementationOnce(async () => {
+      service.setDraft(fId, 'dirty f mid-prompt', '/repo')
+      service.setDirty(fId, true, '/repo')
+      return true
+    })
+    await service.closeRight(b.id, '/repo', leftPaneId)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([b.id, fId])
+    expect(service.getTab(fId, '/repo')?.dirty).toBe(true)
+    expect(rightPaneId).not.toBe(leftPaneId)
+  })
+
+  it('closes all tabs across all panes when paneId is omitted in closeAll', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    service.setDraft(a.id, 'dirty a', '/repo')
+    service.setDirty(a.id, true, '/repo')
+    service.splitPane('horizontal', { tabId: b.id, mode: 'move' })
+
+    mockedConfirmAction.mockResolvedValueOnce(false)
+    await service.closeAll('/repo')
+    expect(service.getSnapshot().tabs.map((t) => t.id)).toEqual([a.id, b.id])
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    await service.closeAll('/repo')
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().tabs).toEqual([])
+  })
 })
