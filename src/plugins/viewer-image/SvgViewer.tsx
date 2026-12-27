@@ -12,10 +12,12 @@ import {
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import { readTextFile } from '../../core/ipc/fs'
 import { useSettings } from '../../core/hooks/useCordis'
+import { usePaneId } from '../../components/PaneContext'
 import { formatBytes, shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
 import { FileNotice } from '../shared/FileNotice'
+import { useLiveDraft } from '../shared/useLiveDraft'
 import { buildSvgDataUrl } from './svgPreview'
 
 // CodeMirror stays in its lazy chunk and is only fetched when editing the source.
@@ -29,6 +31,7 @@ const MIN_ZOOM = 0.05
 const MAX_ZOOM = 16
 
 export function SvgViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const settings = useSettings()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -79,7 +82,7 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
   }, [ctx, tab.id, tab.root, tab.path, tab.externalRevision])
 
   const isEditing = tab.mode === 'edit'
-  const draft = tab.dirty ? ctx.tabs.getDraft(tab.id, tab.root) : undefined
+  const draft = useLiveDraft(ctx, tab, !isEditing)
   const source = draft ?? tab.content ?? ''
   const dataUrl = useMemo(() => buildSvgDataUrl(source), [source])
 
@@ -174,7 +177,7 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
             <CopyRefButton
               title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
               getText={() =>
-                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
               }
               onCopied={(ok, text) =>
                 ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
@@ -293,7 +296,7 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
           <CopyRefButton
             title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
             getText={() =>
-              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
             }
             onCopied={(ok, text) =>
               ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
@@ -331,7 +334,7 @@ export function SvgViewer({ ctx, tab }: ViewerProps) {
               </p>
               <button
                 type="button"
-                onClick={() => ctx.tabs.toggleMode(tab.id)}
+                onClick={() => ctx.tabs.toggleMode(tab.id, tab.root, paneId)}
                 className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-white/[0.07] px-3 py-1.5 text-[12px] font-medium text-text transition-colors hover:bg-white/[0.11]"
               >
                 <FileCode size={13} />

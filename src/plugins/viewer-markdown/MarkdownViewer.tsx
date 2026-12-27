@@ -23,6 +23,8 @@ import { FileNotice } from '../shared/FileNotice'
 import { shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
+import { usePaneId } from '../../components/PaneContext'
+import { useLiveDraft } from '../shared/useLiveDraft'
 import { MermaidBlock } from './MermaidBlock'
 import {
   extractToc,
@@ -72,6 +74,7 @@ function findScopedElementById(container: HTMLElement | null, id: string): HTMLE
 }
 
 export function MarkdownViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<'binary' | 'tooLarge' | null>(null)
@@ -117,7 +120,7 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
   }, [ctx, tab.id, tab.root, tab.path, tab.externalRevision])
 
   const isEditing = tab.mode === 'edit'
-  const draft = tab.dirty ? ctx.tabs.getDraft(tab.id) : undefined
+  const draft = useLiveDraft(ctx, tab, !isEditing)
   const source = draft ?? tab.content ?? ''
 
   const { frontmatter, body: markdownBody } = useMemo(
@@ -309,7 +312,7 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
           iconSize={12.5}
           title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
           getText={() =>
-            formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+            formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
           }
           onCopied={(ok, text) =>
             ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')

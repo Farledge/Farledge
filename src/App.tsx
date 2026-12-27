@@ -3,8 +3,7 @@ import { Folder, Plus, X } from 'lucide-react'
 import { useCordis, useUiSlots, useWorkspace } from './core/hooks/useCordis'
 import { EmptyState } from './components/EmptyState'
 import { ActivityRail } from './components/ActivityRail'
-import { TabBar } from './components/TabBar'
-import { ViewerHost } from './components/ViewerHost'
+import { EditorSplitLayout } from './components/EditorSplitLayout'
 import { BottomPanels } from './components/BottomPanels'
 import { StatusBar } from './components/StatusBar'
 import { SettingsModal } from './components/SettingsModal'
@@ -216,10 +215,7 @@ export function App() {
         )}
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-app">
-          <TabBar />
-          <div className="relative min-h-0 flex-1 overflow-hidden">
-            <ViewerHost />
-          </div>
+          <EditorSplitLayout />
           <BottomPanels />
         </main>
       </div>

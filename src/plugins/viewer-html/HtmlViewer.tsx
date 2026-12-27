@@ -18,7 +18,9 @@ import { useSettings } from '../../core/hooks/useCordis'
 import { formatBytes, shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
+import { usePaneId } from '../../components/PaneContext'
 import { FileNotice } from '../shared/FileNotice'
+import { useLiveDraft } from '../shared/useLiveDraft'
 import { getHtmlIframeKey, getHtmlSandbox } from './htmlPreview'
 
 // CodeMirror is only fetched when the user enters Source / Edit mode.
@@ -35,6 +37,7 @@ const VIEWPORTS = [
 type ViewportPreset = (typeof VIEWPORTS)[number]['id']
 
 export function HtmlViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const settings = useSettings()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -82,6 +85,10 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
     }
   }, [ctx, tab.id, tab.root, tab.path, tab.externalRevision])
 
+  const isEditing = tab.mode === 'edit'
+  const draft = useLiveDraft(ctx, tab, !isEditing)
+  const source = draft ?? tab.content ?? ''
+
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-xs text-muted">
@@ -123,10 +130,7 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
     )
   }
 
-  const isEditing = tab.mode === 'edit'
   const shortcutSave = shortcutLabel('Mod+S')
-  const draft = tab.dirty ? ctx.tabs.getDraft(tab.id, tab.root) : undefined
-  const source = draft ?? tab.content ?? ''
 
   if (isEditing) {
     return (
@@ -145,7 +149,7 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
             <CopyRefButton
               title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
               getText={() =>
-                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
               }
               onCopied={(ok, text) =>
                 ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
@@ -265,7 +269,7 @@ export function HtmlViewer({ ctx, tab }: ViewerProps) {
           <CopyRefButton
             title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
             getText={() =>
-              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
             }
             onCopied={(ok, text) =>
               ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')

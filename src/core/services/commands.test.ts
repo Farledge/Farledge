@@ -364,4 +364,24 @@ describe('CommandService terminal focus guard', () => {
     dispatch(commandEvent('c', { terminal: false }))
     expect(runs['context.copyReference']).toHaveBeenCalledTimes(1)
   })
+
+  it('matches Mod+Shift+\\ when US keyboards report key="|" and code="Backslash"', () => {
+    const splitDown = vi.fn()
+    service.register({
+      id: 'tabs.splitDown',
+      title: 'Split Down',
+      shortcut: 'Mod+Shift+\\',
+      run: splitDown,
+    })
+    dispatch(
+      keyEvent({
+        ctrlKey: true,
+        shiftKey: true,
+        key: '|',
+        code: 'Backslash',
+        target: {},
+      }),
+    )
+    expect(splitDown).toHaveBeenCalledTimes(1)
+  })
 })

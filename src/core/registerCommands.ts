@@ -109,6 +109,52 @@ export function registerCoreCommands(ctx: Context): void {
   })
 
   ctx.commands.register({
+    id: 'tabs.splitRight',
+    title: 'Split Editor Right',
+    shortcut: 'Mod+\\',
+    run: () => {
+      ctx.tabs.splitPane('horizontal')
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.splitDown',
+    title: 'Split Editor Down',
+    shortcut: 'Mod+Shift+\\',
+    run: () => {
+      ctx.tabs.splitPane('vertical')
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.focusNextPane',
+    title: 'Focus Next Pane',
+    shortcut: 'Mod+Alt+ArrowRight',
+    run: () => {
+      ctx.tabs.focusAdjacentPane(1)
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.focusPrevPane',
+    title: 'Focus Previous Pane',
+    shortcut: 'Mod+Alt+ArrowLeft',
+    run: () => {
+      ctx.tabs.focusAdjacentPane(-1)
+    },
+  })
+
+  ctx.commands.register({
+    id: 'tabs.closePane',
+    title: 'Close Active Pane',
+    run: async () => {
+      const snapshot = ctx.tabs.getSnapshot()
+      if (snapshot.panes.length <= 1) return
+      await ctx.tabs.closePane(snapshot.activePaneId)
+    },
+  })
+
+  ctx.commands.register({
     id: 'context.copyReference',
     title: 'Copy Reference (@path:L…)',
     shortcut: 'Mod+Shift+C',

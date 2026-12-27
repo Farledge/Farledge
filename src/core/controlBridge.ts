@@ -45,6 +45,8 @@ function buildContextSnapshot(
     name: project.name,
   }))
   const tabsSnapshot = ctx.tabs.getSnapshot()
+  const activePane = tabsSnapshot.panes.find((pane) => pane.id === tabsSnapshot.activePaneId)
+  const activePaneTab = activePane?.tabs.find((tab) => tab.id === activePane.activeTabId)
   const openTabs: ControlContextTab[] = tabsSnapshot.tabs.map((tab) => ({
     id: tab.id,
     root: tab.root,
@@ -54,16 +56,18 @@ function buildContextSnapshot(
     extension: tab.extension,
     handlerId: tab.handlerId,
     kind: tab.kind,
-    mode: tab.mode,
+    mode:
+      activePaneTab && tab.id === activePaneTab.id ? activePaneTab.mode : tab.mode,
     dirty: tab.dirty,
     active: tab.id === tabsSnapshot.activeTabId,
   }))
 
-  const activeBase = tabsSnapshot.tabs.find((tab) => tab.id === tabsSnapshot.activeTabId)
+  const activeBase =
+    activePaneTab ?? tabsSnapshot.tabs.find((tab) => tab.id === tabsSnapshot.activeTabId)
   const activeEntry = openTabs.find((tab) => tab.active)
   let activeTab: ControlActiveTab | null = null
   if (activeBase && activeEntry) {
-    const selection = ctx.tabs.getSelection(activeBase.id, activeBase.root)
+    const selection = ctx.tabs.getSelection(activeBase.id, activeBase.root, activePane?.id)
     activeTab = {
       ...activeEntry,
       selection: selection

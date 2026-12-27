@@ -6,6 +6,7 @@ import { useSettings } from '../../core/hooks/useCordis'
 import { formatBytes, languageLabel, shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
+import { usePaneId } from '../../components/PaneContext'
 import { FileNotice } from '../shared/FileNotice'
 
 // CodeMirror 6 lives in its own lazy chunk, shared with the Markdown editor.
@@ -14,6 +15,7 @@ const CodeEditor = lazy(() =>
 )
 
 export function CodeViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const settings = useSettings()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -115,7 +117,7 @@ export function CodeViewer({ ctx, tab }: ViewerProps) {
           <CopyRefButton
             title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
             getText={() =>
-              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
             }
             onCopied={(ok, text) =>
               ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')

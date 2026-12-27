@@ -4,6 +4,19 @@ import { readTextFile, writeTextFile } from '../ipc/fs'
 import { confirmAction } from '../dialog'
 import { isPathWithin } from '../../lib/path'
 import { ProjectBuckets, SnapshotNotifier } from '../store'
+import {
+  collectPaneIds,
+  createSingleLayout,
+  findAdjacentPane,
+  removeLeaf,
+  splitLeaf,
+  updateSplitRatio,
+  type LayoutNode,
+  type SplitDirection,
+  type SplitSide,
+} from './paneLayout'
+
+export type { LayoutNode, SplitDirection, SplitSide } from './paneLayout'
 
 export type TabMode = 'view' | 'edit'
 export type TabBadgeTone = 'accent' | 'warning' | 'info' | 'danger' | 'neutral'
@@ -54,6 +67,36 @@ export interface OpenCustomTabOptions {
   tooltip?: string
   size?: number
   mode?: TabMode
+  paneId?: string
+}
+
+export interface PaneSnapshot {
+  id: string
+  tabs: Tab[]
+  activeTabId: string | null
+}
+
+export interface SplitPaneOptions {
+  paneId?: string
+  tabId?: string
+  root?: string
+  side?: SplitSide
+  mode?: 'duplicate' | 'move' | 'empty'
+}
+
+export interface MoveTabOptions {
+  sourcePaneId?: string
+  targetIndex?: number
+  splitDirection?: SplitDirection
+  splitSide?: SplitSide
+  root?: string
+}
+
+export interface DraftChangePayload {
+  root: string
+  tabId: string
+  text: string
+  sourcePaneId?: string
 }
 
 export interface TabSelection {
@@ -83,6 +126,9 @@ export interface TabsSnapshot {
   root: string | null
   tabs: Tab[]
   activeTabId: string | null
+  panes: PaneSnapshot[]
+  activePaneId: string
+  layout: LayoutNode
   saveError: string | null
   lastSavedAt: number | null
   /** Transient status-bar notice (e.g. keyboard-shortcut confirmation). */
@@ -91,16 +137,29 @@ export interface TabsSnapshot {
   dirtyCounts: ReadonlyMap<string, number>
 }
 
+interface TabPaneState {
+  id: string
+  tabIds: string[]
+  activeTabId: string | null
+  /** Per-pane Read/Edit mode overrides so split views of one file stay independent. */
+  modes: Map<string, TabMode>
+}
+
 interface ProjectTabBucket {
   tabs: Tab[]
   activeTabId: string | null
+  panes: Map<string, TabPaneState>
+  layout: LayoutNode
+  activePaneId: string
+  nextPaneSeq: number
+  nextSplitSeq: number
   /** Latest unsaved editor text per tab id. Deliberately outside reactive snapshots. */
   drafts: Map<string, string>
-  /** On-demand selection readers per tab id. Deliberately outside reactive snapshots. */
+  /** On-demand selection readers keyed by `${paneId}\0${tabId}`. */
   selectionProviders: Map<string, SelectionProvider>
   /** Pending line/range reveals for editors that have not mounted yet. */
   pendingReveals: Map<string, PendingReveal>
-  /** Live line/range reveal handlers registered by mounted editors. */
+  /** Live line/range reveal handlers keyed by `${paneId}\0${tabId}`. */
   revealHandlers: Map<string, RevealHandler>
   /** Timestamps of recent in-app writes, whose watcher echoes need a content check. */
   selfWrites: Map<string, number>
@@ -108,13 +167,19 @@ interface ProjectTabBucket {
   lastSavedAt: number | null
 }
 
+const DEFAULT_PANE_ID = 'pane-1'
+const DEFAULT_LAYOUT: LayoutNode = createSingleLayout(DEFAULT_PANE_ID)
 const SELF_WRITE_WINDOW_MS = 1500
 const EMPTY_DIRTY_COUNTS: ReadonlyMap<string, number> = new Map()
+const EMPTY_PANES: PaneSnapshot[] = [{ id: DEFAULT_PANE_ID, tabs: [], activeTabId: null }]
 
 const EMPTY_SNAPSHOT: TabsSnapshot = {
   root: null,
   tabs: [],
   activeTabId: null,
+  panes: EMPTY_PANES,
+  activePaneId: DEFAULT_PANE_ID,
+  layout: DEFAULT_LAYOUT,
   saveError: null,
   lastSavedAt: null,
   notice: null,
@@ -125,10 +190,29 @@ function saveKey(root: string, id: string): string {
   return `${root}\0${id}`
 }
 
+function paneTabKey(paneId: string, tabId: string): string {
+  return `${paneId}\0${tabId}`
+}
+
+function createPaneState(id: string): TabPaneState {
+  return {
+    id,
+    tabIds: [],
+    activeTabId: null,
+    modes: new Map(),
+  }
+}
+
 function createBucket(): ProjectTabBucket {
+  const pane = createPaneState(DEFAULT_PANE_ID)
   return {
     tabs: [],
     activeTabId: null,
+    panes: new Map([[DEFAULT_PANE_ID, pane]]),
+    layout: createSingleLayout(DEFAULT_PANE_ID),
+    activePaneId: DEFAULT_PANE_ID,
+    nextPaneSeq: 2,
+    nextSplitSeq: 1,
     drafts: new Map(),
     selectionProviders: new Map(),
     pendingReveals: new Map(),
@@ -152,6 +236,8 @@ export class TabService extends Service {
   /** Transient status-bar notice; deliberately global and cleared by a timer. */
   private notice: string | null = null
   private noticeTimer: ReturnType<typeof setTimeout> | null = null
+  /** Non-reactive live-draft subscribers so split views of one file stay in sync. */
+  private readonly draftListeners = new Set<(payload: DraftChangePayload) => void>()
 
   constructor(ctx: Context) {
     super(ctx, 'tabs')
@@ -188,6 +274,141 @@ export class TabService extends Service {
 
   getSnapshot = (): TabsSnapshot => this.snapshot
 
+  private getActivePane(bucket: ProjectTabBucket): TabPaneState {
+    let pane = bucket.panes.get(bucket.activePaneId)
+    if (!pane) {
+      const first = bucket.panes.values().next().value
+      if (first) {
+        bucket.activePaneId = first.id
+        return first
+      }
+      pane = createPaneState(DEFAULT_PANE_ID)
+      bucket.panes.set(DEFAULT_PANE_ID, pane)
+      bucket.layout = createSingleLayout(DEFAULT_PANE_ID)
+      bucket.activePaneId = DEFAULT_PANE_ID
+    }
+    return pane
+  }
+
+  private effectiveTab(pane: TabPaneState, tab: Tab): Tab {
+    const mode = pane.modes.get(tab.id) ?? tab.mode
+    return mode === tab.mode ? tab : { ...tab, mode }
+  }
+
+  private syncActiveTabId(bucket: ProjectTabBucket): void {
+    bucket.activeTabId = this.getActivePane(bucket).activeTabId
+  }
+
+  private isTabInOtherPane(bucket: ProjectTabBucket, tabId: string, excludePaneId: string): boolean {
+    for (const pane of bucket.panes.values()) {
+      if (pane.id !== excludePaneId && pane.tabIds.includes(tabId)) return true
+    }
+    return false
+  }
+
+  private deletePaneHandlersForTab(bucket: ProjectTabBucket, paneId: string, tabId: string): void {
+    const key = paneTabKey(paneId, tabId)
+    bucket.selectionProviders.delete(key)
+    bucket.revealHandlers.delete(key)
+  }
+
+  private deleteAllHandlersForTab(bucket: ProjectTabBucket, tabId: string): void {
+    for (const paneId of bucket.panes.keys()) {
+      this.deletePaneHandlersForTab(bucket, paneId, tabId)
+      bucket.pendingReveals.delete(paneTabKey(paneId, tabId))
+    }
+    bucket.selectionProviders.delete(tabId)
+    bucket.revealHandlers.delete(tabId)
+    bucket.pendingReveals.delete(tabId)
+  }
+
+  private removeTabCompletely(bucket: ProjectTabBucket, tabId: string): void {
+    bucket.tabs = bucket.tabs.filter((item) => item.id !== tabId)
+    bucket.drafts.delete(tabId)
+    this.deleteAllHandlersForTab(bucket, tabId)
+  }
+
+  private removePaneAndFocusFallback(bucket: ProjectTabBucket, paneId: string): boolean {
+    if (bucket.panes.size <= 1) return false
+    const nextLayout = removeLeaf(bucket.layout, paneId)
+    if (!nextLayout) return false
+    const fallbackPaneId = findAdjacentPane(bucket.layout, paneId)
+    bucket.panes.delete(paneId)
+    bucket.layout = nextLayout
+    if (bucket.activePaneId === paneId && fallbackPaneId && bucket.panes.has(fallbackPaneId)) {
+      bucket.activePaneId = fallbackPaneId
+    } else {
+      this.getActivePane(bucket)
+    }
+    return true
+  }
+
+  private collapsePaneIfEmpty(bucket: ProjectTabBucket, paneId: string): void {
+    if (bucket.panes.size <= 1) return
+    const pane = bucket.panes.get(paneId)
+    if (!pane || pane.tabIds.length > 0) return
+    this.removePaneAndFocusFallback(bucket, paneId)
+  }
+
+  private syncBaseTabModeIfSingle(bucket: ProjectTabBucket, tabId: string): void {
+    const holders: TabPaneState[] = []
+    for (const pane of bucket.panes.values()) {
+      if (pane.tabIds.includes(tabId)) holders.push(pane)
+    }
+    if (holders.length !== 1) return
+    const effective = holders[0].modes.get(tabId)
+    if (effective !== undefined) this.updateTab(bucket, tabId, { mode: effective })
+  }
+
+  private attachAndActivateTab(
+    bucket: ProjectTabBucket,
+    targetPane: TabPaneState,
+    tabId: string,
+  ): boolean {
+    let changed = bucket.activePaneId !== targetPane.id
+    bucket.activePaneId = targetPane.id
+    if (!targetPane.tabIds.includes(tabId)) {
+      targetPane.tabIds = [...targetPane.tabIds, tabId]
+      changed = true
+    }
+    if (targetPane.activeTabId !== tabId) {
+      targetPane.activeTabId = tabId
+      changed = true
+    }
+    return changed
+  }
+
+  private removeTabFromPane(bucket: ProjectTabBucket, pane: TabPaneState, tabId: string): boolean {
+    const index = pane.tabIds.indexOf(tabId)
+    if (index < 0) return false
+    pane.tabIds = pane.tabIds.filter((item) => item !== tabId)
+    pane.modes.delete(tabId)
+    this.deletePaneHandlersForTab(bucket, pane.id, tabId)
+    bucket.pendingReveals.delete(paneTabKey(pane.id, tabId))
+    if (pane.activeTabId === tabId) {
+      pane.activeTabId = pane.tabIds[Math.min(index, pane.tabIds.length - 1)] ?? null
+    }
+    this.syncBaseTabModeIfSingle(bucket, tabId)
+    return true
+  }
+
+  private findPaneHoldingTab(
+    bucket: ProjectTabBucket,
+    tabId: string,
+    preferredPaneId?: string,
+  ): TabPaneState | undefined {
+    if (preferredPaneId) {
+      const preferred = bucket.panes.get(preferredPaneId)
+      if (preferred?.tabIds.includes(tabId)) return preferred
+    }
+    const active = this.getActivePane(bucket)
+    if (active.tabIds.includes(tabId)) return active
+    for (const pane of bucket.panes.values()) {
+      if (pane.tabIds.includes(tabId)) return pane
+    }
+    return undefined
+  }
+
   private commit(): void {
     const active = this.activeRoot ? this.buckets.get(this.activeRoot) : undefined
     const dirtyCounts = new Map<string, number>()
@@ -197,16 +418,40 @@ export class TabService extends Service {
         bucket.tabs.reduce((count, tab) => (tab.dirty ? count + 1 : count), 0),
       )
     }
+    if (active) this.syncActiveTabId(active)
+    const tabById = new Map<string, Tab>()
+    for (const tab of active?.tabs ?? []) tabById.set(tab.id, tab)
+    const panes: PaneSnapshot[] = active
+      ? [...active.panes.values()].map((pane) => ({
+          id: pane.id,
+          tabs: pane.tabIds
+            .map((id) => tabById.get(id))
+            .filter((tab): tab is Tab => Boolean(tab))
+            .map((tab) => this.effectiveTab(pane, tab)),
+          activeTabId: pane.activeTabId,
+        }))
+      : EMPTY_PANES
     this.snapshot = {
       root: this.activeRoot,
       tabs: active?.tabs ?? [],
       activeTabId: active?.activeTabId ?? null,
+      panes,
+      activePaneId: active?.activePaneId ?? DEFAULT_PANE_ID,
+      layout: active?.layout ?? DEFAULT_LAYOUT,
       saveError: active?.saveError ?? null,
       lastSavedAt: active?.lastSavedAt ?? null,
       notice: this.notice,
       dirtyCounts,
     }
     this.notifier.emit()
+  }
+
+  /** Subscribe to live unsaved text updates without triggering React renders. */
+  onDraftChange(listener: (payload: DraftChangePayload) => void): () => void {
+    this.draftListeners.add(listener)
+    return () => {
+      this.draftListeners.delete(listener)
+    }
   }
 
   /** Show a brief status-bar confirmation; the next notice or timer replaces it. */
@@ -353,12 +598,34 @@ export class TabService extends Service {
 
   getActiveTab(): Tab | undefined {
     const bucket = this.activeRoot ? this.buckets.get(this.activeRoot) : undefined
-    if (!bucket?.activeTabId) return undefined
-    return bucket.tabs.find((tab) => tab.id === bucket.activeTabId)
+    if (!bucket) return undefined
+    const pane = this.getActivePane(bucket)
+    if (!pane.activeTabId) return undefined
+    const tab = bucket.tabs.find((item) => item.id === pane.activeTabId)
+    return tab ? this.effectiveTab(pane, tab) : undefined
   }
 
   getDraft(id: string, root?: string): string | undefined {
     return this.locateTab(id, root)?.bucket.drafts.get(id)
+  }
+
+  private lookupPaneHandler<T>(
+    map: Map<string, T>,
+    bucket: ProjectTabBucket,
+    tabId: string,
+    paneId?: string,
+  ): T | undefined {
+    if (paneId) {
+      const exact = map.get(paneTabKey(paneId, tabId))
+      if (exact) return exact
+    }
+    const activeMatch = map.get(paneTabKey(bucket.activePaneId, tabId))
+    if (activeMatch) return activeMatch
+    for (const id of bucket.panes.keys()) {
+      const match = map.get(paneTabKey(id, tabId))
+      if (match) return match
+    }
+    return map.get(tabId)
   }
 
   /**
@@ -369,20 +636,27 @@ export class TabService extends Service {
     id: string,
     provider: SelectionProvider | null,
     root?: string,
+    paneId?: string,
   ): void {
     const located = this.locateTab(id, root)
     if (!located) return
-    if (provider) located.bucket.selectionProviders.set(id, provider)
-    else located.bucket.selectionProviders.delete(id)
+    const key = paneId ? paneTabKey(paneId, id) : id
+    if (provider) located.bucket.selectionProviders.set(key, provider)
+    else located.bucket.selectionProviders.delete(key)
   }
 
   /** Read the live selection for a tab (defaults to the active tab). */
-  getSelection(id?: string, root?: string): TabSelection | null {
+  getSelection(id?: string, root?: string, paneId?: string): TabSelection | null {
     const targetId = id ?? this.getActiveTab()?.id
     if (!targetId) return null
     const located = this.locateTab(targetId, root)
     if (!located) return null
-    const provider = located.bucket.selectionProviders.get(targetId)
+    const provider = this.lookupPaneHandler(
+      located.bucket.selectionProviders,
+      located.bucket,
+      targetId,
+      paneId,
+    )
     if (!provider) return null
     try {
       return provider()
@@ -395,23 +669,37 @@ export class TabService extends Service {
    * Register (or clear) the line/range reveal handler for a mounted editor.
    * Kept outside reactive snapshots so scrolling/selection never triggers React.
    */
-  setRevealHandler(id: string, handler: RevealHandler | null, root?: string): void {
+  setRevealHandler(
+    id: string,
+    handler: RevealHandler | null,
+    root?: string,
+    paneId?: string,
+  ): void {
     const located = this.locateTab(id, root)
     if (!located) return
-    if (handler) located.bucket.revealHandlers.set(id, handler)
-    else located.bucket.revealHandlers.delete(id)
+    const key = paneId ? paneTabKey(paneId, id) : id
+    if (handler) located.bucket.revealHandlers.set(key, handler)
+    else located.bucket.revealHandlers.delete(key)
   }
 
   /**
    * Reveal a line/range in a tab. Calls the mounted editor immediately when
    * available, otherwise queues it so it runs once the editor mounts.
    */
-  revealLine(id: string, startLine: number, endLine?: number, root?: string): void {
+  revealLine(
+    id: string,
+    startLine: number,
+    endLine?: number,
+    root?: string,
+    paneId?: string,
+  ): void {
     const located = this.locateTab(id, root)
     if (!located) return
     const { bucket } = located
-    const handler = bucket.revealHandlers.get(id)
+    const handler = this.lookupPaneHandler(bucket.revealHandlers, bucket, id, paneId)
+    const targetPaneId = paneId ?? this.findPaneHoldingTab(bucket, id)?.id ?? bucket.activePaneId
     if (handler) {
+      bucket.pendingReveals.delete(paneTabKey(targetPaneId, id))
       bucket.pendingReveals.delete(id)
       try {
         handler(startLine, endLine)
@@ -419,17 +707,31 @@ export class TabService extends Service {
         console.error('[farledge] reveal handler failed', error)
       }
     } else {
-      bucket.pendingReveals.set(id, { startLine, endLine })
+      const key = paneId ? paneTabKey(paneId, id) : id
+      bucket.pendingReveals.set(key, { startLine, endLine })
     }
   }
 
   /** Take (and clear) a pending reveal for a tab that just mounted its editor. */
-  consumePendingReveal(id: string, root?: string): PendingReveal | null {
+  consumePendingReveal(id: string, root?: string, paneId?: string): PendingReveal | null {
     const located = this.locateTab(id, root)
     if (!located) return null
-    const pending = located.bucket.pendingReveals.get(id)
+    const { bucket } = located
+    if (paneId) {
+      const scopedKey = paneTabKey(paneId, id)
+      const scoped = bucket.pendingReveals.get(scopedKey)
+      if (scoped) {
+        bucket.pendingReveals.delete(scopedKey)
+        return scoped
+      }
+      // Fall back to an unscoped reveal only when this is the active pane (or sole holder).
+      if (bucket.activePaneId !== paneId && this.isTabInOtherPane(bucket, id, paneId)) {
+        return null
+      }
+    }
+    const pending = bucket.pendingReveals.get(id)
     if (!pending) return null
-    located.bucket.pendingReveals.delete(id)
+    bucket.pendingReveals.delete(id)
     return pending
   }
 
@@ -464,17 +766,16 @@ export class TabService extends Service {
 
   // ---- tab lifecycle ------------------------------------------------------
 
-  openFile(root: string, entry: DirEntry): string | null {
+  openFile(root: string, entry: DirEntry, paneId?: string): string | null {
     if (entry.isDir) return null
     const bucket = this.buckets.ensure(root)
+    const targetPane =
+      (paneId && bucket.panes.get(paneId)) || this.getActivePane(bucket)
     const existing = bucket.tabs.find(
       (tab) => tab.kind === 'file' && tab.path === entry.path,
     )
     if (existing) {
-      if (bucket.activeTabId !== existing.id) {
-        bucket.activeTabId = existing.id
-        this.commit()
-      }
+      if (this.attachAndActivateTab(bucket, targetPane, existing.id)) this.commit()
       return existing.id
     }
     const handler = this.host.fileHandlers.resolve(entry)
@@ -495,7 +796,7 @@ export class TabService extends Service {
       externalRevision: 0,
     }
     bucket.tabs = [...bucket.tabs, tab]
-    bucket.activeTabId = tab.id
+    this.attachAndActivateTab(bucket, targetPane, tab.id)
     bucket.saveError = null
     this.commit()
     return tab.id
@@ -507,12 +808,11 @@ export class TabService extends Service {
    */
   openCustom(options: OpenCustomTabOptions): string {
     const bucket = this.buckets.ensure(options.root)
+    const targetPane =
+      (options.paneId && bucket.panes.get(options.paneId)) || this.getActivePane(bucket)
     const existing = bucket.tabs.find((tab) => tab.id === options.id)
     if (existing) {
-      if (bucket.activeTabId !== existing.id) {
-        bucket.activeTabId = existing.id
-        this.commit()
-      }
+      if (this.attachAndActivateTab(bucket, targetPane, existing.id)) this.commit()
       return existing.id
     }
     const tab: Tab = {
@@ -533,15 +833,228 @@ export class TabService extends Service {
       tooltip: options.tooltip,
     }
     bucket.tabs = [...bucket.tabs, tab]
-    bucket.activeTabId = tab.id
+    this.attachAndActivateTab(bucket, targetPane, tab.id)
     bucket.saveError = null
     this.commit()
     return tab.id
   }
 
-  async closeTab(id: string, force = false, root?: string): Promise<boolean> {
+  // ---- pane lifecycle -----------------------------------------------------
+
+  focusPane(paneId: string, root?: string): void {
+    const targetRoot = root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket || !bucket.panes.has(paneId)) return
+    if (bucket.activePaneId === paneId) return
+    bucket.activePaneId = paneId
+    this.commit()
+  }
+
+  focusAdjacentPane(offset: 1 | -1 = 1, root?: string): void {
+    const targetRoot = root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket || bucket.panes.size <= 1) return
+    const ordered = collectPaneIds(bucket.layout)
+    if (ordered.length <= 1) return
+    const index = ordered.indexOf(bucket.activePaneId)
+    const nextIndex = ((index < 0 ? 0 : index) + offset + ordered.length) % ordered.length
+    const nextPaneId = ordered[nextIndex]
+    if (nextPaneId && nextPaneId !== bucket.activePaneId) {
+      bucket.activePaneId = nextPaneId
+      this.commit()
+    }
+  }
+
+  setSplitRatio(splitId: string, ratio: number, root?: string): void {
+    const targetRoot = root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket) return
+    const nextLayout = updateSplitRatio(bucket.layout, splitId, ratio)
+    if (nextLayout === bucket.layout) return
+    bucket.layout = nextLayout
+    this.commit()
+  }
+
+  splitPane(direction: SplitDirection, options: SplitPaneOptions = {}): string | null {
+    const targetRoot = options.root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket) return null
+    const sourcePane =
+      (options.paneId && bucket.panes.get(options.paneId)) || this.getActivePane(bucket)
+    const mode = options.mode ?? 'duplicate'
+    const tabId = mode === 'empty' ? null : (options.tabId ?? sourcePane.activeTabId)
+    const tab = tabId ? bucket.tabs.find((item) => item.id === tabId) : undefined
+
+    const newPaneId = `pane-${bucket.nextPaneSeq++}`
+    const splitId = `split-${bucket.nextSplitSeq++}`
+    const newPane = createPaneState(newPaneId)
+
+    if (tab) {
+      const inheritedMode = sourcePane.modes.get(tab.id) ?? tab.mode
+      // Pin both panes' modes explicitly when duplicating so toggling either stays isolated.
+      if (!sourcePane.modes.has(tab.id)) sourcePane.modes.set(tab.id, inheritedMode)
+      newPane.tabIds = [tab.id]
+      newPane.activeTabId = tab.id
+      newPane.modes.set(tab.id, inheritedMode)
+      if (mode === 'move') {
+        this.removeTabFromPane(bucket, sourcePane, tab.id)
+      }
+    }
+
+    bucket.panes.set(newPaneId, newPane)
+    bucket.layout = splitLeaf(
+      bucket.layout,
+      sourcePane.id,
+      newPaneId,
+      direction,
+      splitId,
+      options.side ?? 'second',
+    )
+    bucket.activePaneId = newPaneId
+    this.commit()
+    return newPaneId
+  }
+
+  async closePane(paneId: string, root?: string): Promise<boolean> {
+    const targetRoot = root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket || bucket.panes.size <= 1) return false
+    const pane = bucket.panes.get(paneId)
+    if (!pane) return false
+
+    const uniqueIds = pane.tabIds.filter(
+      (id) => !this.isTabInOtherPane(bucket, id, paneId),
+    )
+    const uniqueDirty = bucket.tabs.filter(
+      (tab) => tab.dirty && uniqueIds.includes(tab.id),
+    )
+    if (uniqueDirty.length > 0) {
+      const ok = await confirmAction(
+        uniqueDirty.length === 1
+          ? `Close "${uniqueDirty[0].name}" without saving?`
+          : `Close ${uniqueDirty.length} tabs with unsaved changes?`,
+        {
+          title: 'Unsaved Changes',
+          okLabel: 'Close Without Saving',
+          cancelLabel: 'Keep Open',
+        },
+      )
+      if (!ok) return false
+    }
+
+    // Re-check after async dialog.
+    const latestBucket = this.buckets.get(targetRoot!)
+    if (!latestBucket || latestBucket.panes.size <= 1) return false
+    const latestPane = latestBucket.panes.get(paneId)
+    if (!latestPane) return false
+
+    const tabsToCheck = [...latestPane.tabIds]
+    latestPane.tabIds = []
+    for (const tabId of tabsToCheck) {
+      this.deletePaneHandlersForTab(latestBucket, paneId, tabId)
+      latestBucket.pendingReveals.delete(paneTabKey(paneId, tabId))
+      if (!this.isTabInOtherPane(latestBucket, tabId, paneId)) {
+        this.removeTabCompletely(latestBucket, tabId)
+      } else {
+        this.syncBaseTabModeIfSingle(latestBucket, tabId)
+      }
+    }
+
+    if (!this.removePaneAndFocusFallback(latestBucket, paneId)) return false
+    this.commit()
+    return true
+  }
+
+  moveTabToPane(tabId: string, targetPaneId: string, options: MoveTabOptions = {}): void {
+    const targetRoot = options.root ?? this.activeRoot
+    const bucket = targetRoot ? this.buckets.get(targetRoot) : undefined
+    if (!bucket) return
+    const tab = bucket.tabs.find((item) => item.id === tabId)
+    if (!tab) return
+    const targetPane = bucket.panes.get(targetPaneId)
+    if (!targetPane) return
+    const requestedSource = options.sourcePaneId ? bucket.panes.get(options.sourcePaneId) : undefined
+    const sourcePane =
+      requestedSource?.tabIds.includes(tabId)
+        ? requestedSource
+        : this.findPaneHoldingTab(bucket, tabId)
+    if (!sourcePane) return
+
+    const inheritedMode = sourcePane.modes.get(tabId) ?? tab.mode
+
+    if (options.splitDirection) {
+      // Avoid splitting the sole tab of a pane off onto itself.
+      if (sourcePane.id === targetPane.id && sourcePane.tabIds.length <= 1) return
+      const newPaneId = `pane-${bucket.nextPaneSeq++}`
+      const splitId = `split-${bucket.nextSplitSeq++}`
+      const newPane = createPaneState(newPaneId)
+      newPane.tabIds = [tabId]
+      newPane.activeTabId = tabId
+      if (inheritedMode !== tab.mode) newPane.modes.set(tabId, inheritedMode)
+
+      this.removeTabFromPane(bucket, sourcePane, tabId)
+      bucket.panes.set(newPaneId, newPane)
+      bucket.layout = splitLeaf(
+        bucket.layout,
+        targetPane.id,
+        newPaneId,
+        options.splitDirection,
+        splitId,
+        options.splitSide ?? 'second',
+      )
+      this.collapsePaneIfEmpty(bucket, sourcePane.id)
+      bucket.activePaneId = newPaneId
+      this.commit()
+      return
+    }
+
+    if (sourcePane.id === targetPane.id) {
+      const currentIndex = targetPane.tabIds.indexOf(tabId)
+      if (currentIndex < 0) return
+      const desired = options.targetIndex ?? targetPane.tabIds.length
+      const next = targetPane.tabIds.filter((item) => item !== tabId)
+      const adjusted = desired > currentIndex ? desired - 1 : desired
+      const clamped = Math.max(0, Math.min(next.length, adjusted))
+      next.splice(clamped, 0, tabId)
+      targetPane.tabIds = next
+      targetPane.activeTabId = tabId
+      bucket.activePaneId = targetPane.id
+      this.commit()
+      return
+    }
+
+    this.removeTabFromPane(bucket, sourcePane, tabId)
+    const without = targetPane.tabIds.filter((item) => item !== tabId)
+    const insertAt =
+      options.targetIndex !== undefined
+        ? Math.max(0, Math.min(without.length, options.targetIndex))
+        : without.length
+    without.splice(insertAt, 0, tabId)
+    targetPane.tabIds = without
+    targetPane.activeTabId = tabId
+    if (inheritedMode !== tab.mode) targetPane.modes.set(tabId, inheritedMode)
+    else targetPane.modes.delete(tabId)
+
+    this.collapsePaneIfEmpty(bucket, sourcePane.id)
+    bucket.activePaneId = targetPane.id
+    this.commit()
+  }
+
+  async closeTab(id: string, force = false, root?: string, paneId?: string): Promise<boolean> {
     const located = this.locateTab(id, root)
     if (!located) return false
+
+    if (paneId) {
+      const pane = located.bucket.panes.get(paneId)
+      if (!pane || !pane.tabIds.includes(id)) return false
+      if (this.isTabInOtherPane(located.bucket, id, paneId)) {
+        this.removeTabFromPane(located.bucket, pane, id)
+        this.collapsePaneIfEmpty(located.bucket, paneId)
+        this.commit()
+        return true
+      }
+    }
+
     if (
       !force &&
       located.tab.dirty &&
@@ -557,16 +1070,26 @@ export class TabService extends Service {
     const current = this.locateTab(id, located.root)
     if (!current) return false
     const { bucket } = current
+
+    if (paneId) {
+      const currentPane = bucket.panes.get(paneId)
+      if (!currentPane || !currentPane.tabIds.includes(id)) return false
+      if (this.isTabInOtherPane(bucket, id, paneId)) {
+        this.removeTabFromPane(bucket, currentPane, id)
+        this.collapsePaneIfEmpty(bucket, paneId)
+        this.commit()
+        return true
+      }
+    }
+
     const currentIndex = bucket.tabs.findIndex((item) => item.id === id)
     if (currentIndex < 0) return false
-    bucket.tabs = bucket.tabs.filter((item) => item.id !== id)
-    bucket.drafts.delete(id)
-    bucket.selectionProviders.delete(id)
-    bucket.pendingReveals.delete(id)
-    bucket.revealHandlers.delete(id)
-    if (bucket.activeTabId === id) {
-      const next = bucket.tabs[Math.min(currentIndex, bucket.tabs.length - 1)]
-      bucket.activeTabId = next ? next.id : null
+    this.removeTabCompletely(bucket, id)
+
+    for (const pane of [...bucket.panes.values()]) {
+      if (this.removeTabFromPane(bucket, pane, id)) {
+        this.collapsePaneIfEmpty(bucket, pane.id)
+      }
     }
     this.commit()
     return true
@@ -574,13 +1097,57 @@ export class TabService extends Service {
 
   async closeActive(): Promise<void> {
     const bucket = this.activeRoot ? this.buckets.get(this.activeRoot) : undefined
-    if (bucket?.activeTabId) await this.closeTab(bucket.activeTabId, false, this.activeRoot ?? undefined)
+    if (!bucket) return
+    const activePane = this.getActivePane(bucket)
+    if (activePane.activeTabId) {
+      await this.closeTab(
+        activePane.activeTabId,
+        false,
+        this.activeRoot ?? undefined,
+        activePane.id,
+      )
+    } else if (bucket.panes.size > 1) {
+      await this.closePane(activePane.id, this.activeRoot ?? undefined)
+    }
   }
 
-  async closeOthers(id: string, root?: string): Promise<void> {
+  async closeOthers(id: string, root?: string, paneId?: string): Promise<void> {
     const located = this.locateTab(id, root)
     if (!located) return
     const { bucket } = located
+    const targetPane = paneId ? bucket.panes.get(paneId) : undefined
+
+    if (targetPane) {
+      if (!targetPane.tabIds.includes(id)) return
+      const otherIds = targetPane.tabIds.filter((item) => item !== id)
+      if (otherIds.length === 0) return
+      const uniqueOtherTabs = bucket.tabs.filter(
+        (tab) => otherIds.includes(tab.id) && !this.isTabInOtherPane(bucket, tab.id, targetPane.id),
+      )
+      if (uniqueOtherTabs.some((tab) => tab.dirty)) {
+        const ok = await confirmAction('Close other tabs and discard unsaved changes?', {
+          title: 'Unsaved Changes',
+          okLabel: 'Close Others',
+        })
+        if (!ok) return
+      }
+      // Re-validate state after async dialog.
+      const latestBucket = this.buckets.get(located.root)
+      const latestPane = latestBucket?.panes.get(paneId!)
+      if (!latestBucket || !latestPane || !latestPane.tabIds.includes(id)) return
+      const latestOthers = latestPane.tabIds.filter((item) => item !== id)
+      for (const otherId of latestOthers) {
+        this.removeTabFromPane(latestBucket, latestPane, otherId)
+        if (!this.isTabInOtherPane(latestBucket, otherId, latestPane.id)) {
+          this.removeTabCompletely(latestBucket, otherId)
+        }
+      }
+      latestPane.activeTabId = id
+      latestBucket.activePaneId = latestPane.id
+      this.commit()
+      return
+    }
+
     const others = bucket.tabs.filter((tab) => tab.id !== id)
     if (others.length === 0) return
     if (others.some((tab) => tab.dirty)) {
@@ -590,14 +1157,24 @@ export class TabService extends Service {
       })
       if (!ok) return
     }
-    for (const tab of others) {
-      bucket.drafts.delete(tab.id)
-      bucket.selectionProviders.delete(tab.id)
-      bucket.pendingReveals.delete(tab.id)
-      bucket.revealHandlers.delete(tab.id)
+    // Re-validate state after async dialog.
+    const latestBucket = this.buckets.get(located.root)
+    if (!latestBucket || !latestBucket.tabs.some((tab) => tab.id === id)) return
+    const latestOthers = latestBucket.tabs.filter((tab) => tab.id !== id)
+    for (const tab of latestOthers) {
+      this.removeTabCompletely(latestBucket, tab.id)
     }
-    bucket.tabs = bucket.tabs.filter((tab) => tab.id === id)
-    bucket.activeTabId = id
+    for (const pane of [...latestBucket.panes.values()]) {
+      for (const tab of latestOthers) {
+        this.removeTabFromPane(latestBucket, pane, tab.id)
+      }
+      this.collapsePaneIfEmpty(latestBucket, pane.id)
+    }
+    const holder = this.findPaneHoldingTab(latestBucket, id)
+    if (holder) {
+      holder.activeTabId = id
+      latestBucket.activePaneId = holder.id
+    }
     this.commit()
   }
 
@@ -618,62 +1195,97 @@ export class TabService extends Service {
       affected = bucket.tabs.filter((tab) => matches(tab.path))
       if (affected.length === 0) return true
     }
-    const activeIndex = bucket.tabs.findIndex((tab) => tab.id === bucket.activeTabId)
-    const remaining = bucket.tabs.filter((tab) => !matches(tab.path))
-    for (const tab of affected) {
-      bucket.drafts.delete(tab.id)
-      bucket.selectionProviders.delete(tab.id)
-      bucket.pendingReveals.delete(tab.id)
-      bucket.revealHandlers.delete(tab.id)
+    const affectedIds = new Set(affected.map((tab) => tab.id))
+    for (const tabId of affectedIds) {
+      this.removeTabCompletely(bucket, tabId)
     }
-    bucket.tabs = remaining
-    if (bucket.activeTabId && !remaining.some((tab) => tab.id === bucket.activeTabId)) {
-      const next =
-        remaining[Math.min(Math.max(activeIndex, 0), remaining.length - 1)] ??
-        remaining[remaining.length - 1]
-      bucket.activeTabId = next ? next.id : null
+    for (const pane of [...bucket.panes.values()]) {
+      for (const tabId of affectedIds) {
+        this.removeTabFromPane(bucket, pane, tabId)
+      }
+      this.collapsePaneIfEmpty(bucket, pane.id)
     }
     this.commit()
     return true
   }
 
-  setActive(id: string, root?: string): void {
+  setActive(id: string, root?: string, paneId?: string): void {
     const located = this.locateTab(id, root ?? this.activeRoot ?? undefined)
     if (!located) return
-    if (located.bucket.activeTabId === id) return
-    located.bucket.activeTabId = id
+    const { bucket } = located
+    const targetPane = this.findPaneHoldingTab(bucket, id, paneId)
+    if (!targetPane) return
+    if (bucket.activePaneId === targetPane.id && targetPane.activeTabId === id) return
+    targetPane.activeTabId = id
+    bucket.activePaneId = targetPane.id
     this.commit()
   }
 
-  setMode(id: string, mode: TabMode, root?: string): void {
+  setMode(id: string, mode: TabMode, root?: string, paneId?: string): void {
     const located = this.locateTab(id, root)
-    if (!located || located.tab.mode === mode) return
+    if (!located) return
+    const { bucket, tab } = located
+    const targetPane = this.findPaneHoldingTab(bucket, id, paneId)
     if (mode === 'edit') {
-      const handler = this.host.fileHandlers.get(located.tab.handlerId)
+      const handler = this.host.fileHandlers.get(tab.handlerId)
       if (!handler?.canEdit) return
     }
-    this.updateTab(located.bucket, id, { mode })
+    if (targetPane) {
+      const currentMode = targetPane.modes.get(id) ?? tab.mode
+      if (currentMode === mode) return
+      targetPane.modes.set(id, mode)
+      // Only mirror onto the base tab when no other pane shares it; otherwise
+      // another pane without an override would inherit this pane's mode.
+      if (!this.isTabInOtherPane(bucket, id, targetPane.id)) {
+        this.updateTab(bucket, id, { mode })
+      }
+      this.commit()
+      return
+    }
+    if (tab.mode === mode) return
+    this.updateTab(bucket, id, { mode })
     this.commit()
   }
 
-  toggleMode(id: string, root?: string): void {
-    const tab = this.getTab(id, root)
-    if (!tab) return
-    this.setMode(id, tab.mode === 'edit' ? 'view' : 'edit', tab.root)
+  toggleMode(id: string, root?: string, paneId?: string): void {
+    const located = this.locateTab(id, root)
+    if (!located) return
+    const pane = this.findPaneHoldingTab(located.bucket, id, paneId)
+    const currentMode = pane?.modes.get(id) ?? located.tab.mode
+    this.setMode(id, currentMode === 'edit' ? 'view' : 'edit', located.root, pane?.id)
   }
 
   toggleActiveMode(): void {
     const bucket = this.activeRoot ? this.buckets.get(this.activeRoot) : undefined
-    if (bucket?.activeTabId) this.toggleMode(bucket.activeTabId, this.activeRoot ?? undefined)
+    if (!bucket) return
+    const activePane = this.getActivePane(bucket)
+    if (activePane.activeTabId) {
+      this.toggleMode(activePane.activeTabId, this.activeRoot ?? undefined, activePane.id)
+    }
   }
 
   // ---- content / dirty / external sync ------------------------------------
 
   /** Store keystrokes without notifying subscribers (high-frequency path). */
-  setDraft(id: string, text: string, root?: string): void {
+  setDraft(id: string, text: string, root?: string, sourcePaneId?: string): void {
     const located = this.locateTab(id, root)
     if (!located) return
     located.bucket.drafts.set(id, text)
+    if (this.draftListeners.size > 0) {
+      const payload: DraftChangePayload = {
+        root: located.root,
+        tabId: id,
+        text,
+        sourcePaneId,
+      }
+      for (const listener of [...this.draftListeners]) {
+        try {
+          listener(payload)
+        } catch (error) {
+          console.error('[farledge] draft listener failed', error)
+        }
+      }
+    }
   }
 
   /** Called by viewers after loading the file from disk. */

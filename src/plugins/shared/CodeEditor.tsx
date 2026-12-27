@@ -6,6 +6,7 @@ import { Compartment, EditorState, Transaction, type Extension } from '@codemirr
 import { EditorView, keymap } from '@codemirror/view'
 import type { PendingReveal, Tab } from '../../core/services/tabs'
 import { useAnnotations } from '../../core/hooks/useCordis'
+import { usePaneId } from '../../components/PaneContext'
 import { normalizeRefPath } from '../../lib/contextFormat'
 import { annotationLineHighlight, type AnnotationLineRange } from './annotationHighlight'
 import { farledgeEditorExtensions } from './editorTheme'
@@ -103,6 +104,7 @@ export function revealRangeInView(
  * flips notify React subscribers.
  */
 export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = false }: CodeEditorProps) {
+  const paneId = usePaneId()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const wrapCompartmentRef = useRef<Compartment | null>(null)
@@ -174,7 +176,7 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
           if (update.transactions.some((tr) => tr.annotation(Transaction.remote))) return
           const { doc } = update.state
           const text = doc.sliceString(0, doc.length, lineEndingRef.current)
-          ctx.tabs.setDraft(tabId, text, root)
+          ctx.tabs.setDraft(tabId, text, root, paneId)
           const dirty = text !== baselineRef.current
           ctx.tabs.setDirty(tabId, dirty, root)
         }),
@@ -196,6 +198,7 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
           return current ? selectionFromView(current) : null
         },
         root,
+        paneId,
       )
       ctx.tabs.setRevealHandler(
         tabId,
@@ -204,8 +207,9 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
           if (current) revealRangeInView(current, startLine, endLine)
         },
         root,
+        paneId,
       )
-      const pendingReveal = ctx.tabs.consumePendingReveal(tabId, root)
+      const pendingReveal = ctx.tabs.consumePendingReveal(tabId, root, paneId)
       if (pendingReveal) appliedRevealRef.current = pendingReveal
       if (appliedRevealRef.current) {
         revealRangeInView(view, appliedRevealRef.current.startLine, appliedRevealRef.current.endLine)
@@ -231,12 +235,23 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
       viewRef.current = null
       wrapCompartmentRef.current = null
       annotationCompartmentRef.current = null
-      ctx.tabs.setSelectionProvider(tabId, null, root)
-      ctx.tabs.setRevealHandler(tabId, null, root)
+      ctx.tabs.setSelectionProvider(tabId, null, root, paneId)
+      ctx.tabs.setRevealHandler(tabId, null, root, paneId)
     }
     // The editor is created once per mount; tab.id/mode changes are keyed by the parent.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, tab.root, readOnly])
+  }, [tab.id, tab.root, readOnly, paneId])
+
+  // Mirror live edits made to the same file in another split pane.
+  useEffect(() => {
+    return ctx.tabs.onDraftChange((payload) => {
+      if (payload.root !== tab.root || payload.tabId !== tab.id) return
+      if (paneId && payload.sourcePaneId === paneId) return
+      const view = viewRef.current
+      if (!view) return
+      applyExternalReload(view, withLineEnding(payload.text, '\n'), applyingExternalRef)
+    })
+  }, [ctx, tab.root, tab.id, paneId])
 
   // Reconfigure word wrap in place so drafts, selection and undo history survive.
   useEffect(() => {
@@ -274,7 +289,9 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
       const { doc } = view.state
       const text = doc.sliceString(0, doc.length, lineEndingRef.current)
       const dirty = text !== baselineRef.current
-      if (dirty) ctx.tabs.setDraft(tab.id, text, tab.root)
+      if (dirty && ctx.tabs.getDraft(tab.id, tab.root) !== text) {
+        ctx.tabs.setDraft(tab.id, text, tab.root, paneId)
+      }
       ctx.tabs.setDirty(tab.id, dirty, tab.root)
       return
     }
@@ -285,7 +302,7 @@ export function CodeEditor({ ctx, tab, initialContent, readOnly = false, wrap = 
       applyingExternalRef,
     )
     ctx.tabs.setDirty(tab.id, false, tab.root)
-  }, [tab.content, tab.externalRevision, tab.dirty, tab.id, tab.root, ctx])
+  }, [tab.content, tab.externalRevision, tab.dirty, tab.id, tab.root, ctx, paneId])
 
   return (
     <div className="relative h-full w-full">

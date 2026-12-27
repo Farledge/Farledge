@@ -9,9 +9,11 @@ import {
 } from 'react'
 import { BookOpen, FileWarning, LoaderCircle, RotateCcw } from 'lucide-react'
 import type { FileHandler, ViewerProps } from '../core/services/fileHandlers'
-import { useCordis, useTabs } from '../core/hooks/useCordis'
+import type { PaneSnapshot } from '../core/services/tabs'
+import { useCordis } from '../core/hooks/useCordis'
 import { shortcutLabel } from '../lib/format'
 import { FarledgeMark } from './FarledgeMark'
+import { PaneIdContext } from './PaneContext'
 
 /** One lazy React component per registered handler; resolved through handler.loadViewer(). */
 const viewerCache = new Map<string, LazyExoticComponent<ComponentType<ViewerProps>>>()
@@ -113,12 +115,35 @@ function WelcomePanel() {
   )
 }
 
-export function ViewerHost() {
-  const ctx = useCordis()
-  const tabs = useTabs()
-  const activeTab = tabs.tabs.find((tab) => tab.id === tabs.activeTabId)
+function EmptyPanePanel({ isActive }: { isActive: boolean }) {
+  return (
+    <div className="flex h-full w-full items-center justify-center p-6">
+      <div className="animate-fade-in flex max-w-xs flex-col items-center text-center">
+        <p className={`text-[13px] font-medium ${isActive ? 'text-text/85' : 'text-muted'}`}>
+          Empty pane
+        </p>
+        <p className="mt-1 text-[11.5px] leading-relaxed text-faint">
+          Click a file in Explorer or drag a tab here to view it side by side.
+        </p>
+      </div>
+    </div>
+  )
+}
 
-  if (!activeTab) return <WelcomePanel />
+export interface ViewerHostProps {
+  paneId: string
+  pane: PaneSnapshot
+  isActivePane: boolean
+  isSplit: boolean
+}
+
+export function ViewerHost({ paneId, pane, isActivePane, isSplit }: ViewerHostProps) {
+  const ctx = useCordis()
+  const activeTab = pane.tabs.find((tab) => tab.id === pane.activeTabId)
+
+  if (!activeTab) {
+    return isSplit ? <EmptyPanePanel isActive={isActivePane} /> : <WelcomePanel />
+  }
 
   const handler = ctx.fileHandlers.get(activeTab.handlerId)
   if (!handler) {
@@ -164,11 +189,13 @@ export function ViewerHost() {
         </div>
       )}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <ViewerErrorBoundary key={`${activeTab.id}:${handler.id}`}>
-          <Suspense fallback={<ViewerLoading label={handler.label} />}>
-            <Viewer key={activeTab.id} ctx={ctx} tab={activeTab} />
-          </Suspense>
-        </ViewerErrorBoundary>
+        <PaneIdContext.Provider value={paneId}>
+          <ViewerErrorBoundary key={`${paneId}:${activeTab.id}:${handler.id}`}>
+            <Suspense fallback={<ViewerLoading label={handler.label} />}>
+              <Viewer key={`${paneId}:${activeTab.id}`} ctx={ctx} tab={activeTab} />
+            </Suspense>
+          </ViewerErrorBoundary>
+        </PaneIdContext.Provider>
       </div>
     </div>
   )

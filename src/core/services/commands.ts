@@ -53,7 +53,12 @@ export function matchesShortcut(shortcut: string, event: KeyboardEvent): boolean
   }
   if (event.shiftKey !== wantsShift) return false
   if (event.altKey !== wantsAlt) return false
-  if (event.key.toLowerCase() !== key) return false
+  const eventKey = event.key.toLowerCase()
+  if (eventKey !== key) {
+    // On US keyboards, Shift+\ reports key="|" with code="Backslash".
+    if (key === '\\' && wantsShift && event.code === 'Backslash') return true
+    return false
+  }
   return true
 }
 

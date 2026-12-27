@@ -11,7 +11,10 @@ export function StatusBar() {
 
   const root = workspace.activeRoot
   const watcherError = root ? (workspace.watcherErrors[root] ?? null) : null
-  const activeTab = tabs.tabs.find((tab) => tab.id === tabs.activeTabId)
+  const activePane = tabs.panes.find((pane) => pane.id === tabs.activePaneId)
+  const activeTab =
+    activePane?.tabs.find((tab) => tab.id === activePane.activeTabId) ??
+    tabs.tabs.find((tab) => tab.id === tabs.activeTabId)
   const handler = activeTab ? ctx.fileHandlers.get(activeTab.handlerId) : undefined
   const fileSpec = activeTab
     ? fileIconSpec(activeTab.name, activeTab.extension, false)

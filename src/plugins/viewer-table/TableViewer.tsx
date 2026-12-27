@@ -17,7 +17,9 @@ import { useSettings } from '../../core/hooks/useCordis'
 import { formatBytes, shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
+import { usePaneId } from '../../components/PaneContext'
 import { FileNotice } from '../shared/FileNotice'
+import { useLiveDraft } from '../shared/useLiveDraft'
 import { parseDelimited } from './parseDelimited'
 import {
   buildColumnLabels,
@@ -36,6 +38,7 @@ const INITIAL_VISIBLE_ROWS = 400
 const ROW_STEP = 500
 
 export function TableViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const settings = useSettings()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -87,7 +90,7 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
 
   const isTsv = (tab.extension ?? '').toLowerCase() === 'tsv' || /\.tsv$/i.test(tab.name)
   const delimiter: ',' | '\t' = isTsv ? '\t' : ','
-  const draft = tab.dirty ? ctx.tabs.getDraft(tab.id, tab.root) : undefined
+  const draft = useLiveDraft(ctx, tab, tab.mode !== 'edit')
   const source = draft ?? tab.content ?? ''
   const rows = useMemo(() => parseDelimited(source, delimiter), [source, delimiter])
 
@@ -178,7 +181,7 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
             <CopyRefButton
               title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
               getText={() =>
-                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+                formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
               }
               onCopied={(ok, text) =>
                 ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')
@@ -284,7 +287,7 @@ export function TableViewer({ ctx, tab }: ViewerProps) {
           <CopyRefButton
             title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
             getText={() =>
-              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
             }
             onCopied={(ok, text) =>
               ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')

@@ -22,6 +22,7 @@ import { diffSectionLabel, type DiffTabMeta } from './index'
 import { basename, shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
+import { usePaneId } from '../../components/PaneContext'
 import { joinPath } from '../../lib/path'
 import { farledgeEditorExtensions } from '../shared/editorTheme'
 import { loadLanguageExtension } from '../shared/languages'
@@ -45,6 +46,7 @@ function sameDiff(a: GitFileDiff, b: GitFileDiff): boolean {
 }
 
 export function DiffViewer({ ctx, tab }: ViewerProps) {
+  const paneId = usePaneId()
   const git = useGit()
   const diffMeta = tab.meta as DiffTabMeta | undefined
   const section: GitDiffSection = diffMeta?.section ?? 'unstaged'
@@ -79,12 +81,13 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
         return view ? selectionFromView(view) : null
       },
       tab.root,
+      paneId,
     )
     return () => {
       activeEditorRef.current = null
-      ctx.tabs.setSelectionProvider(tab.id, null, tab.root)
+      ctx.tabs.setSelectionProvider(tab.id, null, tab.root, paneId)
     }
-  }, [ctx, tab.id, tab.root])
+  }, [ctx, tab.id, tab.root, paneId])
 
   // Fetch the diff whenever the tab / section / watcher-driven status changes.
   useEffect(() => {
@@ -253,7 +256,7 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
           <CopyRefButton
             title={`Copy reference (@path:L…) (${shortcutLabel('Mod+Shift+C')})`}
             getText={() =>
-              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root))
+              formatFileRef(tab.relativePath, ctx.tabs.getSelection(tab.id, tab.root, paneId))
             }
             onCopied={(ok, text) =>
               ctx.tabs.showNotice(ok ? `Copied ${text}` : 'Could not copy to clipboard')

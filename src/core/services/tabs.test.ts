@@ -877,3 +877,194 @@ describe('TabService multi-project isolation', () => {
     expect(service.getSnapshot().dirtyCounts.get(rootB)).toBe(1)
   })
 })
+
+describe('TabService split panes', () => {
+  beforeEach(() => {
+    workspace.emitActive('/repo')
+  })
+
+  it('duplicates the active tab when splitting and closes shared tab without prompting', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    service.setDraft(a.id, 'unsaved', '/repo')
+    service.setDirty(a.id, true, '/repo')
+
+    const rightPaneId = service.splitPane('horizontal')
+    expect(rightPaneId).not.toBeNull()
+    const afterSplit = service.getSnapshot()
+    expect(afterSplit.panes).toHaveLength(2)
+    expect(afterSplit.activePaneId).toBe(rightPaneId)
+    expect(afterSplit.layout.type).toBe('split')
+    expect(afterSplit.panes[0].tabs.map((t) => t.id)).toEqual([a.id])
+    expect(afterSplit.panes[1].tabs.map((t) => t.id)).toEqual([a.id])
+
+    // Closing the duplicate in the second pane must not prompt or drop the draft.
+    const closed = await service.closeTab(a.id, false, '/repo', rightPaneId!)
+    expect(closed).toBe(true)
+    expect(mockedConfirmAction).not.toHaveBeenCalled()
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().activeTabId).toBe(a.id)
+    expect(service.getDraft(a.id, '/repo')).toBe('unsaved')
+    expect(service.getTab(a.id, '/repo')?.dirty).toBe(true)
+  })
+
+  it('keeps independent Read/Edit modes and selection providers per pane', () => {
+    const a = openTextTab('/repo', 'docs/note.md')
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal')!
+
+    service.setMode(a.id, 'edit', '/repo', rightPaneId)
+    const snap = service.getSnapshot()
+    expect(snap.panes[0].tabs[0].mode).toBe('view')
+    expect(snap.panes[1].tabs[0].mode).toBe('edit')
+    expect(service.getActiveTab()?.mode).toBe('edit')
+
+    service.setSelectionProvider(
+      a.id,
+      () => ({ startLine: 1, endLine: 2, hasSelection: false, getText: () => '' }),
+      '/repo',
+      leftPaneId,
+    )
+    service.setSelectionProvider(
+      a.id,
+      () => ({ startLine: 10, endLine: 12, hasSelection: true, getText: () => 'right' }),
+      '/repo',
+      rightPaneId,
+    )
+    expect(service.getSelection(a.id, '/repo')?.startLine).toBe(10)
+
+    service.focusPane(leftPaneId)
+    expect(service.getActiveTab()?.mode).toBe('view')
+    expect(service.getSelection(a.id, '/repo')?.startLine).toBe(1)
+  })
+
+  it('emits live draft changes to listeners with sourcePaneId', () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const seen: Array<{ tabId: string; text: string; sourcePaneId?: string }> = []
+    const off = service.onDraftChange((payload) => {
+      seen.push({ tabId: payload.tabId, text: payload.text, sourcePaneId: payload.sourcePaneId })
+    })
+    service.setDraft(a.id, 'hello', '/repo', 'pane-1')
+    off()
+    service.setDraft(a.id, 'world', '/repo', 'pane-1')
+
+    expect(seen).toEqual([{ tabId: a.id, text: 'hello', sourcePaneId: 'pane-1' }])
+  })
+
+  it('reorders tabs, moves across panes, splits on drop, and collapses empty source panes', () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    const leftPaneId = service.getSnapshot().activePaneId
+
+    // Reorder b before a in the same pane.
+    service.moveTabToPane(b.id, leftPaneId, { sourcePaneId: leftPaneId, targetIndex: 0 })
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([b.id, a.id])
+
+    // Split by dragging a to the right edge of leftPaneId.
+    service.moveTabToPane(a.id, leftPaneId, {
+      sourcePaneId: leftPaneId,
+      splitDirection: 'horizontal',
+      splitSide: 'second',
+    })
+    const splitSnap = service.getSnapshot()
+    expect(splitSnap.panes).toHaveLength(2)
+    expect(splitSnap.panes[0].tabs.map((t) => t.id)).toEqual([b.id])
+    expect(splitSnap.panes[1].tabs.map((t) => t.id)).toEqual([a.id])
+
+    // Moving the sole tab back collapses the second pane.
+    const rightPaneId = splitSnap.panes[1].id
+    service.moveTabToPane(a.id, leftPaneId, { sourcePaneId: rightPaneId, targetIndex: 1 })
+    const collapsed = service.getSnapshot()
+    expect(collapsed.panes).toHaveLength(1)
+    expect(collapsed.panes[0].tabs.map((t) => t.id)).toEqual([b.id, a.id])
+  })
+
+  it('prompts once when closing a pane with unique dirty tabs, and skips prompt for shared dirty tabs', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    service.setDraft(a.id, 'dirty a', '/repo')
+    service.setDirty(a.id, true, '/repo')
+    service.setDraft(b.id, 'dirty b', '/repo')
+    service.setDirty(b.id, true, '/repo')
+
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: b.id, mode: 'move' })!
+
+    mockedConfirmAction.mockResolvedValueOnce(false)
+    expect(await service.closePane(rightPaneId)).toBe(false)
+    expect(service.getSnapshot().panes).toHaveLength(2)
+
+    mockedConfirmAction.mockResolvedValueOnce(true)
+    expect(await service.closePane(rightPaneId)).toBe(true)
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().activePaneId).toBe(leftPaneId)
+    expect(service.getTab(b.id, '/repo')).toBeUndefined()
+    expect(service.getTab(a.id, '/repo')?.dirty).toBe(true)
+
+    // Duplicate a into a new pane and close it -> no prompt.
+    mockedConfirmAction.mockClear()
+    const dupPaneId = service.splitPane('vertical')!
+    expect(await service.closePane(dupPaneId)).toBe(true)
+    expect(mockedConfirmAction).not.toHaveBeenCalled()
+    expect(service.getTab(a.id, '/repo')?.dirty).toBe(true)
+  })
+
+  it('resyncs base tab.mode when a shared tab collapses back to one pane', async () => {
+    const a = openTextTab('/repo', 'docs/readme.md')
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal')!
+
+    service.setMode(a.id, 'edit', '/repo', rightPaneId)
+    expect(service.getSnapshot().panes[0].tabs[0].mode).toBe('view')
+    expect(service.getSnapshot().panes[1].tabs[0].mode).toBe('edit')
+
+    // Closing left pane leaves right pane (edit) as sole holder -> base tab.mode syncs to edit.
+    await service.closeTab(a.id, false, '/repo', leftPaneId)
+    expect(service.getTab(a.id, '/repo')?.mode).toBe('edit')
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getActiveTab()?.mode).toBe('edit')
+  })
+
+  it('re-validates state in closeOthers after async confirm and ignores stale sourcePaneId', async () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const b = openTextTab('/repo', 'src/b.ts')
+    service.setDraft(b.id, 'dirty b', '/repo')
+    service.setDirty(b.id, true, '/repo')
+
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: b.id, mode: 'move' })!
+
+    // Passing a wrong sourcePaneId should still resolve the actual holder cleanly.
+    service.moveTabToPane(b.id, leftPaneId, { sourcePaneId: leftPaneId, targetIndex: 1 })
+    expect(service.getSnapshot().panes).toHaveLength(1)
+    expect(service.getSnapshot().panes[0].tabs.map((t) => t.id)).toEqual([a.id, b.id])
+
+    // If the project closes while closeOthers awaits confirmation, it must not throw or resurrect state.
+    mockedConfirmAction.mockImplementationOnce(async () => {
+      workspace.emitClose('/repo')
+      return true
+    })
+    await service.closeOthers(a.id, '/repo', leftPaneId)
+    expect(service.getTab(a.id, '/repo')).toBeUndefined()
+    expect(service.getTab(b.id, '/repo')).toBeUndefined()
+    expect(rightPaneId).not.toBe(leftPaneId)
+  })
+
+  it('scopes pending reveals per pane and cycles focus with focusAdjacentPane', () => {
+    const a = openTextTab('/repo', 'src/a.ts')
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal')!
+
+    service.revealLine(a.id, 42, 44, '/repo', rightPaneId)
+    expect(service.consumePendingReveal(a.id, '/repo', leftPaneId)).toBeNull()
+    expect(service.consumePendingReveal(a.id, '/repo', rightPaneId)).toEqual({
+      startLine: 42,
+      endLine: 44,
+    })
+
+    expect(service.getSnapshot().activePaneId).toBe(rightPaneId)
+    service.focusAdjacentPane(1)
+    expect(service.getSnapshot().activePaneId).toBe(leftPaneId)
+    service.focusAdjacentPane(-1)
+    expect(service.getSnapshot().activePaneId).toBe(rightPaneId)
+  })
+})
