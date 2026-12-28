@@ -216,6 +216,8 @@ export function ExplorerView() {
   const settings = useSettings().settings
   const openProjects = workspace.openProjects
   const activeRoot = workspace.activeRoot
+  const expandedRoots = workspace.expandedRoots
+  const expandedRootSet = new Set(expandedRoots)
   const showHidden = settings.explorer.showHiddenFiles
   const rowHeight = explorerRowHeightFromUi(settings.ui.fontSize)
 
@@ -338,18 +340,31 @@ export function ExplorerView() {
     setScroller(node)
   }, [])
 
-  // Ensure every open project has a tree cache and initial root load when expanded.
+  // Keep each project's root expansion synced with WorkspaceService and load
+  // any newly expanded project roots.
   useEffect(() => {
+    const expandedSet = new Set(expandedRoots)
     let mutated = false
     for (const project of openProjects) {
       const cache = ensureTreeCache(project.root)
-      if (cache.expanded.has(project.root) && !cache.dirs[project.root]?.loaded && !cache.dirs[project.root]?.loading) {
-        void loadDir(project.root, project.root)
+      const shouldExpand = expandedSet.has(project.root)
+      const isExpanded = cache.expanded.has(project.root)
+      if (shouldExpand !== isExpanded) {
+        if (shouldExpand) cache.expanded.add(project.root)
+        else cache.expanded.delete(project.root)
         mutated = true
+      }
+      if (shouldExpand) {
+        if (!cache.dirs[project.root]?.loaded && !cache.dirs[project.root]?.loading) {
+          void loadDir(project.root, project.root)
+          mutated = true
+        } else {
+          flushStaleForProject(project.root)
+        }
       }
     }
     if (mutated) bump()
-  }, [openProjects, loadDir, bump])
+  }, [openProjects, expandedRoots, loadDir, flushStaleForProject, bump])
 
   // Reload whenever dotfile visibility changes (Explorer toolbar, Settings modal
   // or another window). Skip the initial mount run to avoid double-fetching.
@@ -462,6 +477,9 @@ export function ExplorerView() {
 
   const ensureExpanded = (projectRoot: string, dir: string) => {
     const cache = ensureTreeCache(projectRoot)
+    if (dir === projectRoot) {
+      ctx.workspace.setProjectExpanded(projectRoot, true)
+    }
     if (!cache.expanded.has(dir)) {
       cache.expanded.add(dir)
       if (!cache.dirs[dir]?.loaded) void loadDir(projectRoot, dir)
@@ -474,6 +492,7 @@ export function ExplorerView() {
     const cache = ensureTreeCache(projectRoot)
     if (activeRoot !== projectRoot) {
       ctx.workspace.switchProject(projectRoot)
+      ctx.workspace.setProjectExpanded(projectRoot, true)
       if (!cache.expanded.has(projectRoot)) {
         cache.expanded.add(projectRoot)
         if (!cache.dirs[projectRoot]?.loaded) void loadDir(projectRoot, projectRoot)
@@ -482,12 +501,14 @@ export function ExplorerView() {
       bump()
       return
     }
-    if (cache.expanded.has(projectRoot)) {
-      cache.expanded.delete(projectRoot)
-    } else {
+    const nextExpanded = !expandedRootSet.has(projectRoot)
+    ctx.workspace.setProjectExpanded(projectRoot, nextExpanded)
+    if (nextExpanded) {
       cache.expanded.add(projectRoot)
       if (!cache.dirs[projectRoot]?.loaded) void loadDir(projectRoot, projectRoot)
       else flushStaleForProject(projectRoot)
+    } else {
+      cache.expanded.delete(projectRoot)
     }
     bump()
   }
@@ -1365,7 +1386,7 @@ export function ExplorerView() {
         {openProjects.map((project, index) => {
           const cache = ensureTreeCache(project.root)
           const isActive = project.root === activeRoot
-          const isExpanded = cache.expanded.has(project.root)
+          const isExpanded = expandedRootSet.has(project.root)
           const dirty = tabs.dirtyCounts.get(project.root) ?? 0
           const gitChanges = git.changeCounts.get(project.root) ?? 0
           const FolderIcon = isExpanded ? FolderOpen : Folder

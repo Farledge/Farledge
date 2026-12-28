@@ -42,6 +42,8 @@ export interface OpenProject {
 export interface WorkspaceSnapshot {
   openProjects: OpenProject[]
   activeRoot: string | null
+  expandedRoots: string[]
+  activeWorkspaceId: string | null
   recent: RecentProject[]
   watcherErrors: Record<string, string>
   workspaces: SavedWorkspace[]
@@ -110,6 +112,17 @@ function missingFoldersNotice(workspaceName: string, total: number, missingCount
     return `None of the folders in "${workspaceName}" could be opened. They may have been moved or deleted.`
   }
   return `${missingCount} of ${total} folders in "${workspaceName}" could not be opened. They may have been moved or deleted.`
+}
+
+function missingSessionFoldersNotice(total: number, missingCount: number): string {
+  if (missingCount >= total) {
+    return 'None of the folders from the previous session could be opened. They may have been moved or deleted.'
+  }
+  return `${missingCount} of ${total} folders from the previous session could not be opened. They may have been moved or deleted.`
+}
+
+function rootSetKey(roots: readonly string[]): string {
+  return [...new Set(roots.filter(Boolean))].sort().join('\0')
 }
 
 function loadRecent(): RecentProject[] {
@@ -260,6 +273,9 @@ export class WorkspaceService extends Service {
   private readonly host: Context
   private openProjects: OpenProject[] = []
   private activeRoot: string | null = null
+  private expandedRoots = new Set<string>()
+  private activeWorkspaceId: string | null = null
+  private batchOpening = false
   private recent: RecentProject[]
   private watcherErrors: Record<string, string> = {}
   private readonly projectFibers = new Map<string, Fiber>()
@@ -269,6 +285,14 @@ export class WorkspaceService extends Service {
   private watcherIgnoreSync: Promise<void> = Promise.resolve()
   private persistSessionEnabled = false
   private lastPersistedKey: string | null = null
+  private sessionWriteInFlight: Promise<void> | null = null
+  private queuedSessionWrite: {
+    roots: string[]
+    activeRoot: string | null
+    expandedRoots: string[]
+    workspaceId: string | null
+    key: string
+  } | null = null
   private workspaces: SavedWorkspace[] = []
   private workspaceNotice: string | null = null
   private switcherOpen = false
@@ -286,6 +310,8 @@ export class WorkspaceService extends Service {
     this.snapshot = {
       openProjects: [],
       activeRoot: null,
+      expandedRoots: [],
+      activeWorkspaceId: null,
       recent: this.recent,
       watcherErrors: {},
       workspaces: [],
@@ -386,6 +412,8 @@ export class WorkspaceService extends Service {
     this.snapshot = {
       openProjects: this.openProjects,
       activeRoot: this.activeRoot,
+      expandedRoots: [...this.expandedRoots],
+      activeWorkspaceId: this.activeWorkspaceId,
       recent: this.recent,
       watcherErrors: this.watcherErrors,
       workspaces: this.workspaces,
@@ -442,6 +470,7 @@ export class WorkspaceService extends Service {
     }
     this.openProjects = [...this.openProjects, opening]
     this.activeRoot = root
+    if (!this.batchOpening) this.expandedRoots.add(root)
     this.rememberRecent(root)
 
     const fiber = this.host.plugin(projectScope, {
@@ -473,6 +502,38 @@ export class WorkspaceService extends Service {
     this.saveSession()
   }
 
+  /** Expand or collapse a single open project root in the Explorer. */
+  setProjectExpanded(root: string, expanded: boolean): void {
+    if (!this.openProjects.some((project) => project.root === root)) return
+    const has = this.expandedRoots.has(root)
+    if (has === expanded) return
+    if (expanded) this.expandedRoots.add(root)
+    else this.expandedRoots.delete(root)
+    this.commit()
+    this.saveSession()
+  }
+
+  /** Toggle the expanded state of a single open project root. */
+  toggleProjectExpanded(root: string): void {
+    this.setProjectExpanded(root, !this.expandedRoots.has(root))
+  }
+
+  /** Expand or collapse every open project root at once. */
+  setAllProjectsExpanded(expanded: boolean): void {
+    const next = expanded
+      ? new Set(this.openProjects.map((project) => project.root))
+      : new Set<string>()
+    if (
+      next.size === this.expandedRoots.size &&
+      [...next].every((root) => this.expandedRoots.has(root))
+    ) {
+      return
+    }
+    this.expandedRoots = next
+    this.commit()
+    this.saveSession()
+  }
+
   /** Opt in to persisting this window's open-project session. */
   enableSessionPersistence(): void {
     if (this.persistSessionEnabled) return
@@ -480,16 +541,47 @@ export class WorkspaceService extends Service {
     if (this.openProjects.length > 0) this.pushSession()
   }
 
+  private flushSessionWrite(payload: {
+    roots: string[]
+    activeRoot: string | null
+    expandedRoots: string[]
+    workspaceId: string | null
+    key: string
+  }): void {
+    const promise = sessionUpdateWindow(
+      payload.roots,
+      payload.activeRoot,
+      payload.expandedRoots,
+      payload.workspaceId,
+    )
+      .catch((error) => {
+        if (this.lastPersistedKey === payload.key) this.lastPersistedKey = null
+        console.error('[farledge] failed to persist window session', error)
+      })
+      .finally(() => {
+        if (this.sessionWriteInFlight !== promise) return
+        this.sessionWriteInFlight = null
+        const next = this.queuedSessionWrite
+        this.queuedSessionWrite = null
+        if (next) this.flushSessionWrite(next)
+      })
+    this.sessionWriteInFlight = promise
+  }
+
   private pushSession(): void {
     const roots = this.openProjects.map((project) => project.root)
     const activeRoot = this.activeRoot
-    const key = JSON.stringify([roots, activeRoot])
+    const expandedRoots = roots.filter((root) => this.expandedRoots.has(root))
+    const workspaceId = this.activeWorkspaceId
+    const key = JSON.stringify([roots, activeRoot, expandedRoots, workspaceId])
     if (key === this.lastPersistedKey) return
     this.lastPersistedKey = key
-    void sessionUpdateWindow(roots, activeRoot).catch((error) => {
-      this.lastPersistedKey = null
-      console.error('[farledge] failed to persist window session', error)
-    })
+    const payload = { roots, activeRoot, expandedRoots, workspaceId, key }
+    if (this.sessionWriteInFlight) {
+      this.queuedSessionWrite = payload
+    } else {
+      this.flushSessionWrite(payload)
+    }
   }
 
   private saveSession(): void {
@@ -510,16 +602,50 @@ export class WorkspaceService extends Service {
     if (match) this.switchProject(match.root)
   }
 
+  private async applyExpandedRoots(
+    preferred: string[] | null | undefined,
+  ): Promise<void> {
+    if (!Array.isArray(preferred)) {
+      this.expandedRoots = this.activeRoot ? new Set([this.activeRoot]) : new Set()
+      this.commit()
+      return
+    }
+    const openSet = new Set(this.openProjects.map((project) => project.root))
+    const next = new Set<string>()
+    for (const root of preferred) {
+      if (!root) continue
+      if (openSet.has(root)) {
+        next.add(root)
+        continue
+      }
+      try {
+        const canonical = await canonicalizeRoot(root)
+        if (openSet.has(canonical)) next.add(canonical)
+      } catch {
+        // Skip roots that are no longer accessible.
+      }
+    }
+    this.expandedRoots = next
+    this.commit()
+  }
+
   /**
    * Open a batch of roots with intermediate persistence suppressed, then
-   * activate the saved root if one of its canonical projects is available.
+   * activate the saved root and restore expansion state (defaulting to only
+   * the active project expanded when no saved expansion state exists).
    */
   private async openRootsBatch(
     roots: string[],
     activeRoot: string | null,
+    options?: {
+      expandedRoots?: string[] | null
+      workspaceId?: string | null
+    },
   ): Promise<{ opened: number; missing: string[] }> {
     const wasEnabled = this.persistSessionEnabled
+    const wasBatchOpening = this.batchOpening
     this.persistSessionEnabled = false
+    this.batchOpening = true
     let opened = 0
     const missing: string[] = []
     try {
@@ -541,7 +667,13 @@ export class WorkspaceService extends Service {
         }
       }
       if (activeRoot) await this.activateRoot(activeRoot)
+      await this.applyExpandedRoots(options?.expandedRoots)
+      if (options && 'workspaceId' in options) {
+        this.activeWorkspaceId = options.workspaceId ?? null
+        this.commit()
+      }
     } finally {
+      this.batchOpening = wasBatchOpening
       this.persistSessionEnabled = wasEnabled
     }
     return { opened, missing }
@@ -561,7 +693,18 @@ export class WorkspaceService extends Service {
 
   /** Restore a window session supplied by the Rust session store. */
   async restoreWindowSession(session: WindowSession): Promise<number> {
-    const { opened } = await this.openRootsBatch(session.roots, session.activeRoot)
+    const { opened, missing } = await this.openRootsBatch(
+      session.roots,
+      session.activeRoot,
+      {
+        expandedRoots: session.expandedRoots,
+        workspaceId: session.workspaceId ?? null,
+      },
+    )
+    if (missing.length > 0) {
+      this.workspaceNotice = missingSessionFoldersNotice(session.roots.length, missing.length)
+      this.commit()
+    }
     this.pushSession()
     return opened
   }
@@ -608,7 +751,14 @@ export class WorkspaceService extends Service {
       return 0
     }
 
-    const { opened, missing } = await this.openRootsBatch(workspace.roots, workspace.activeRoot)
+    const { opened, missing } = await this.openRootsBatch(
+      workspace.roots,
+      workspace.activeRoot,
+      {
+        expandedRoots: workspace.expandedRoots,
+        workspaceId: workspace.id,
+      },
+    )
     const total = workspace.roots.length
     this.workspaceNotice =
       missing.length > 0 ? missingFoldersNotice(workspace.name, total, missing.length) : null
@@ -658,7 +808,9 @@ export class WorkspaceService extends Service {
 
     const accessibleSet = new Set(accessible)
     const wasEnabled = this.persistSessionEnabled
+    const wasBatchOpening = this.batchOpening
     this.persistSessionEnabled = false
+    this.batchOpening = true
     let opened = 0
     try {
       const toClose = this.openProjects
@@ -676,7 +828,10 @@ export class WorkspaceService extends Service {
         }
       }
       if (workspace.activeRoot) await this.activateRoot(workspace.activeRoot)
+      await this.applyExpandedRoots(workspace.expandedRoots)
+      this.activeWorkspaceId = workspace.id
     } finally {
+      this.batchOpening = wasBatchOpening
       this.persistSessionEnabled = wasEnabled
     }
 
@@ -716,7 +871,19 @@ export class WorkspaceService extends Service {
     const trimmed = name.trim()
     if (!trimmed) return
     try {
-      this.applyWorkspaces(await sessionRenameWorkspace(id, trimmed))
+      const next = await sessionRenameWorkspace(id, trimmed)
+      this.applyWorkspaces(next)
+      const renamed = next.find((workspace) => workspace.id === id)
+      if (
+        renamed &&
+        this.openProjects.length >= 2 &&
+        rootSetKey(renamed.roots) ===
+          rootSetKey(this.openProjects.map((project) => project.root))
+      ) {
+        this.activeWorkspaceId = id
+        this.commit()
+        this.saveSession()
+      }
     } catch (error) {
       console.error('[farledge] failed to rename workspace', error)
       void this.refreshWorkspaces()
@@ -726,6 +893,11 @@ export class WorkspaceService extends Service {
   async removeWorkspace(id: string): Promise<void> {
     try {
       this.applyWorkspaces(await sessionRemoveWorkspace(id))
+      if (this.activeWorkspaceId === id) {
+        this.activeWorkspaceId = null
+        this.commit()
+        this.saveSession()
+      }
     } catch (error) {
       console.error('[farledge] failed to remove workspace', error)
       void this.refreshWorkspaces()
@@ -753,6 +925,8 @@ export class WorkspaceService extends Service {
 
     const wasActive = this.activeRoot === target
     this.openProjects = this.openProjects.filter((project) => project.root !== target)
+    this.expandedRoots.delete(target)
+    if (this.openProjects.length === 0) this.activeWorkspaceId = null
     if (this.watcherErrors[target] !== undefined) {
       const nextErrors = { ...this.watcherErrors }
       delete nextErrors[target]
@@ -791,6 +965,8 @@ export class WorkspaceService extends Service {
     this.projectFibers.clear()
     this.openProjects = []
     this.activeRoot = null
+    this.expandedRoots.clear()
+    this.activeWorkspaceId = null
     this.watcherErrors = {}
     this.commit()
     for (const root of roots) this.emitProjectClose(root)

@@ -209,19 +209,55 @@ describe('WorkspaceService session persistence', () => {
     service.enableSessionPersistence()
 
     await service.openProject('/a')
-    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a'], '/a')
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a'], '/a', ['/a'], null)
 
     await service.openProject('/b')
-    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/b')
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b'],
+      '/b',
+      ['/a', '/b'],
+      null,
+    )
 
     service.switchProject('/a')
-    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b'],
+      '/a',
+      ['/a', '/b'],
+      null,
+    )
+
+    service.setProjectExpanded('/b', false)
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a', ['/a'], null),
+    )
+
+    service.setAllProjectsExpanded(false)
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a', [], null),
+    )
+
+    service.setAllProjectsExpanded(true)
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+        ['/a', '/b'],
+        '/a',
+        ['/a', '/b'],
+        null,
+      ),
+    )
 
     await service.closeProject('/a')
-    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/b'], '/b')
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/b'], '/b', ['/b'], null),
+    )
 
     await service.closeProject('/b')
-    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith([], null)
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith([], null, [], null),
+    )
   })
 
   it('persists per-window without any isMainWindow gating', async () => {
@@ -233,8 +269,18 @@ describe('WorkspaceService session persistence', () => {
     await first.openProject('/first')
     await second.openProject('/second')
 
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/first'], '/first')
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/second'], '/second')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
+      ['/first'],
+      '/first',
+      ['/first'],
+      null,
+    )
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
+      ['/second'],
+      '/second',
+      ['/second'],
+      null,
+    )
   })
 
   it('does not wipe the saved window session on closeAllProjects', async () => {
@@ -285,7 +331,7 @@ describe('WorkspaceService.restoreSession (legacy localStorage)', () => {
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/b')
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], null)
   })
 
   it('defers persistence until enabled after the initial restore', async () => {
@@ -302,7 +348,7 @@ describe('WorkspaceService.restoreSession (legacy localStorage)', () => {
 
     service.enableSessionPersistence()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/a')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/a', ['/a'], null)
   })
 })
 
@@ -324,12 +370,41 @@ describe('WorkspaceService.restoreWindowSession & migrateLegacySession', () => {
     const snapshot = service.getSnapshot()
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/b')
+    expect(snapshot.expandedRoots).toEqual(['/b'])
+    expect(snapshot.workspaceNotice).toContain('1 of 3')
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], null)
 
     // Enabling persistence afterwards must not duplicate the final write.
     service.enableSessionPersistence()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
+  })
+
+  it('restores saved expandedRoots (including empty) and workspaceId', async () => {
+    const service = makeService()
+    await service.restoreWindowSession({
+      roots: ['/a', '/b', '/c'],
+      activeRoot: '/b',
+      expandedRoots: ['/a', '/c'],
+      workspaceId: 'ws-pinned',
+    })
+    expect(service.getSnapshot().expandedRoots).toEqual(['/a', '/c'])
+    expect(service.getSnapshot().activeWorkspaceId).toBe('ws-pinned')
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b', '/c'],
+      '/b',
+      ['/a', '/c'],
+      'ws-pinned',
+    )
+
+    const collapsedService = makeService()
+    await collapsedService.restoreWindowSession({
+      roots: ['/a', '/b'],
+      activeRoot: '/a',
+      expandedRoots: [],
+    })
+    expect(collapsedService.getSnapshot().expandedRoots).toEqual([])
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a', [], null)
   })
 
   it('migrates a legacy localStorage session, then persists once enabled', async () => {
@@ -345,11 +420,12 @@ describe('WorkspaceService.restoreWindowSession & migrateLegacySession', () => {
     const snapshot = service.getSnapshot()
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/b')
+    expect(snapshot.expandedRoots).toEqual(['/b'])
     expect(mockedSessionUpdateWindow).not.toHaveBeenCalled()
 
     service.enableSessionPersistence()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], null)
   })
 
   it('migrates a legacy session into an already-enabled service', async () => {
@@ -364,7 +440,12 @@ describe('WorkspaceService.restoreWindowSession & migrateLegacySession', () => {
 
     expect(restored).toBe(1)
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/only'], '/only')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
+      ['/only'],
+      '/only',
+      ['/only'],
+      null,
+    )
   })
 
   it('returns zero when there is no legacy session to migrate', async () => {
@@ -393,11 +474,13 @@ describe('WorkspaceService workspaces', () => {
     const snapshot = service.getSnapshot()
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/b')
+    expect(snapshot.expandedRoots).toEqual(['/b'])
+    expect(snapshot.activeWorkspaceId).toBe('ws-1')
     expect(snapshot.workspaceNotice).toContain('1 of 3')
     expect(snapshot.workspaceNotice).toContain('Alpha + Beta')
     expect(mockedSessionRemoveWorkspace).not.toHaveBeenCalled()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], 'ws-1')
 
     service.clearWorkspaceNotice()
     expect(service.getSnapshot().workspaceNotice).toBeNull()
@@ -454,6 +537,37 @@ describe('WorkspaceService workspaces', () => {
 
     await service.openWorkspaceInNewWindow('ws-2')
     expect(mockedSessionOpenWorkspaceInNewWindow).toHaveBeenCalledWith('ws-2')
+  })
+
+  it('tracks activeWorkspaceId when renaming the current open project set', async () => {
+    const service = makeService()
+    service.enableSessionPersistence()
+    await service.openProject('/a')
+    await service.openProject('/b')
+    mockedSessionUpdateWindow.mockClear()
+
+    mockedSessionRenameWorkspace.mockResolvedValue([
+      savedWorkspace({ id: 'ws-ab', name: 'Pair', roots: ['/b', '/a'], pinned: true }),
+    ])
+    await service.renameWorkspace('ws-ab', 'Pair')
+
+    expect(service.getSnapshot().activeWorkspaceId).toBe('ws-ab')
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b'],
+      '/b',
+      ['/a', '/b'],
+      'ws-ab',
+    )
+
+    mockedSessionRemoveWorkspace.mockResolvedValue([])
+    await service.removeWorkspace('ws-ab')
+    expect(service.getSnapshot().activeWorkspaceId).toBeNull()
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b'],
+      '/b',
+      ['/a', '/b'],
+      null,
+    )
   })
 
   it('refreshes workspaces when another window emits workspaces-changed', async () => {
@@ -554,9 +668,16 @@ describe('WorkspaceService.switchToWorkspace', () => {
     const snapshot = service.getSnapshot()
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/keep', '/new'])
     expect(snapshot.activeRoot).toBe('/new')
+    expect(snapshot.expandedRoots).toEqual(['/new'])
+    expect(snapshot.activeWorkspaceId).toBe('ws-target')
     expect(snapshot.workspaceNotice).toContain('1 of 3')
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/keep', '/new'], '/new')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
+      ['/keep', '/new'],
+      '/new',
+      ['/new'],
+      'ws-target',
+    )
     expect(mockedSessionRemoveWorkspace).not.toHaveBeenCalled()
   })
 
@@ -581,9 +702,16 @@ describe('WorkspaceService.switchToWorkspace', () => {
     const snapshot = service.getSnapshot()
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/a')
+    expect(snapshot.expandedRoots).toEqual(['/a'])
+    expect(snapshot.activeWorkspaceId).toBe('ws-active')
     expect(snapshot.workspaceNotice).toBeNull()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/a')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
+      ['/a', '/b'],
+      '/a',
+      ['/a'],
+      'ws-active',
+    )
   })
 
   it('notices a missing workspace without changing open projects', async () => {
@@ -597,5 +725,40 @@ describe('WorkspaceService.switchToWorkspace', () => {
     expect(service.getSnapshot().openProjects.map((project) => project.root)).toEqual(['/open'])
     expect(service.getSnapshot().workspaceNotice).toBeTruthy()
     expect(mockedSessionUpdateWindow).not.toHaveBeenCalled()
+  })
+})
+
+describe('WorkspaceService session write serialization', () => {
+  it('coalesces rapid updates and writes them strictly in order', async () => {
+    const resolvers: Array<() => void> = []
+    mockedSessionUpdateWindow.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    const service = makeService()
+    service.enableSessionPersistence()
+
+    await service.openProject('/a')
+    await service.openProject('/b')
+    service.setProjectExpanded('/a', false)
+    service.setAllProjectsExpanded(false)
+
+    // Only the first write is in flight; subsequent updates are coalesced.
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a'], '/a', ['/a'], null)
+
+    resolvers.shift()?.()
+    await vi.waitFor(() => expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(2))
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(
+      ['/a', '/b'],
+      '/b',
+      [],
+      null,
+    )
+
+    resolvers.shift()?.()
+    await Promise.resolve()
   })
 })

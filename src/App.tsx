@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { Folder, Plus, X } from 'lucide-react'
+import { ChevronsDownUp, ChevronsUpDown, Folder, Plus, X } from 'lucide-react'
 import { useCordis, useUiSlots, useWorkspace } from './core/hooks/useCordis'
 import { EmptyState } from './components/EmptyState'
 import { ActivityRail } from './components/ActivityRail'
@@ -81,6 +81,11 @@ export function App() {
   const activeView = slots.sidebar.find((view) => view.id === activeSidebarId) ?? slots.sidebar[0]
   const SidebarComponent = activeView?.component
   const isExplorer = activeView?.id === 'explorer'
+  const allProjectsExpanded =
+    workspace.openProjects.length > 0 &&
+    workspace.openProjects.every((project) =>
+      workspace.expandedRoots.includes(project.root),
+    )
 
   const handleSelectView = (id: string) => {
     if (id === activeSidebarId && sidebarOpen) {
@@ -158,14 +163,42 @@ export function App() {
                   )}
                 </div>
                 {isExplorer ? (
-                  <button
-                    type="button"
-                    title={`Add Folder to Workspace (${shortcutLabel('Mod+O')})`}
-                    className="icon-button h-6 w-6"
-                    onClick={() => void ctx.commands.execute('workspace.openFolder')}
-                  >
-                    <Plus size={13.5} />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {workspace.openProjects.length > 0 && (
+                      <button
+                        type="button"
+                        title={
+                          allProjectsExpanded
+                            ? 'Collapse All Projects'
+                            : 'Expand All Projects'
+                        }
+                        aria-label={
+                          allProjectsExpanded
+                            ? 'Collapse All Projects'
+                            : 'Expand All Projects'
+                        }
+                        className="icon-button h-6 w-6"
+                        onClick={() =>
+                          ctx.workspace.setAllProjectsExpanded(!allProjectsExpanded)
+                        }
+                      >
+                        {allProjectsExpanded ? (
+                          <ChevronsDownUp size={13.5} />
+                        ) : (
+                          <ChevronsUpDown size={13.5} />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title={`Add Folder to Workspace (${shortcutLabel('Mod+O')})`}
+                      aria-label="Add Folder to Workspace"
+                      className="icon-button h-6 w-6"
+                      onClick={() => void ctx.commands.execute('workspace.openFolder')}
+                    >
+                      <Plus size={13.5} />
+                    </button>
+                  </div>
                 ) : (
                   <span
                     className="inline-flex max-w-[130px] shrink-0 items-center gap-1 rounded bg-white/[0.045] px-1.5 py-0.5 text-[10.5px] text-muted"

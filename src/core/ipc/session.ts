@@ -4,6 +4,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 export interface WindowSession {
   roots: string[]
   activeRoot: string | null
+  expandedRoots?: string[] | null
+  workspaceId?: string | null
 }
 
 export interface SavedWorkspace {
@@ -11,6 +13,7 @@ export interface SavedWorkspace {
   name: string
   roots: string[]
   activeRoot: string | null
+  expandedRoots?: string[] | null
   lastOpenedAt: number
   pinned: boolean
 }
@@ -39,9 +42,16 @@ export async function sessionTakeWindowRestore(token: string): Promise<WindowSes
 export async function sessionUpdateWindow(
   roots: string[],
   activeRoot: string | null,
+  expandedRoots?: string[] | null,
+  workspaceId?: string | null,
 ): Promise<void> {
   if (!inTauri()) return
-  await invoke<void>('session_update_window', { roots, activeRoot })
+  await invoke<void>('session_update_window', {
+    roots,
+    activeRoot,
+    expandedRoots: expandedRoots ?? null,
+    workspaceId: workspaceId ?? null,
+  })
 }
 
 export async function sessionListWorkspaces(): Promise<SavedWorkspace[]> {

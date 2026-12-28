@@ -28,11 +28,13 @@ export const projectTrees = new Map<string, ProjectTreeCache>()
 /** Emits when directories went stale or finished loading. */
 export const treeNotifier = new SnapshotNotifier('explorer-tree')
 
+const revealRootListeners = new Set<(root: string) => void>()
+
 export function ensureTreeCache(root: string): ProjectTreeCache {
   let cache = projectTrees.get(root)
   if (!cache) {
     cache = {
-      expanded: new Set([root]),
+      expanded: new Set(),
       dirs: {},
       selectedDir: root,
       tokens: new Map(),
@@ -86,6 +88,7 @@ export function revealExplorerPath(
   const absolutePath = joinPath(root, cleanRelative)
   const selectedDir = parts.length === 0 ? root : dirname(absolutePath)
   cache.selectedDir = selectedDir
+  for (const listener of revealRootListeners) listener(root)
   treeNotifier.emit()
   return { selectedDir }
 }
@@ -110,11 +113,16 @@ function markChanged({ root, paths }: FsChangedPayload): void {
  */
 export function followWorkspace(ctx: Context): void {
   ctx.effect(() => {
+    const onRevealRoot = (root: string) => {
+      ctx.workspace.setProjectExpanded(root, true)
+    }
+    revealRootListeners.add(onRevealRoot)
     const offChange = ctx.workspace.onChange(markChanged)
     const offClose = ctx.workspace.onProjectClose((root) => {
       projectTrees.delete(root)
     })
     return () => {
+      revealRootListeners.delete(onRevealRoot)
       offChange()
       offClose()
       projectTrees.clear()
