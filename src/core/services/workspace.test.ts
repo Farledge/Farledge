@@ -407,6 +407,39 @@ describe('WorkspaceService.restoreWindowSession & migrateLegacySession', () => {
     expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a', [], null)
   })
 
+  it('preserves the saved session on disk when every restored folder is missing', async () => {
+    mockedCanonicalizeRoot.mockRejectedValue(new Error('unmounted'))
+    const service = makeService()
+    await service.restoreWindowSession({
+      roots: ['/vol/a', '/vol/b'],
+      activeRoot: '/vol/a',
+      expandedRoots: ['/vol/a'],
+      workspaceId: 'ws-pinned',
+    })
+    const snapshot = service.getSnapshot()
+    expect(snapshot.openProjects).toEqual([])
+    expect(snapshot.activeWorkspaceId).toBeNull()
+    expect(snapshot.workspaceNotice).toContain('None of the folders from the previous session')
+    expect(mockedSessionUpdateWindow).not.toHaveBeenCalled()
+  })
+
+  it('counts only non-empty roots in the missing-folder notice and detaches workspaceId', async () => {
+    mockedCanonicalizeRoot.mockImplementation(async (root: string) => {
+      if (root === '/missing') throw new Error('missing')
+      return root
+    })
+    const service = makeService()
+    await service.restoreWindowSession({
+      roots: ['', '/a', '/b', '/missing'],
+      activeRoot: '/a',
+      workspaceId: 'ws-pinned',
+    })
+    const snapshot = service.getSnapshot()
+    expect(snapshot.activeWorkspaceId).toBeNull()
+    expect(snapshot.workspaceNotice).toContain('1 of 3')
+    expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a', '/b'], '/a', ['/a'], null)
+  })
+
   it('migrates a legacy localStorage session, then persists once enabled', async () => {
     storage.setItem(
       SESSION_KEY,
@@ -475,12 +508,12 @@ describe('WorkspaceService workspaces', () => {
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/a', '/b'])
     expect(snapshot.activeRoot).toBe('/b')
     expect(snapshot.expandedRoots).toEqual(['/b'])
-    expect(snapshot.activeWorkspaceId).toBe('ws-1')
+    expect(snapshot.activeWorkspaceId).toBeNull()
     expect(snapshot.workspaceNotice).toContain('1 of 3')
     expect(snapshot.workspaceNotice).toContain('Alpha + Beta')
     expect(mockedSessionRemoveWorkspace).not.toHaveBeenCalled()
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
-    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], 'ws-1')
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(['/a', '/b'], '/b', ['/b'], null)
 
     service.clearWorkspaceNotice()
     expect(service.getSnapshot().workspaceNotice).toBeNull()
@@ -567,6 +600,40 @@ describe('WorkspaceService workspaces', () => {
       '/b',
       ['/a', '/b'],
       null,
+    )
+  })
+
+  it('does not hijack activeWorkspaceId when renaming another pinned workspace with the same roots', async () => {
+    const service = makeService()
+    service.enableSessionPersistence()
+    await service.restoreWindowSession({
+      roots: ['/a', '/b'],
+      activeRoot: '/a',
+      workspaceId: 'ws-pinned-1',
+    })
+    mockedSessionRenameWorkspace.mockResolvedValue([
+      savedWorkspace({ id: 'ws-pinned-1', name: 'One', roots: ['/a', '/b'], pinned: true }),
+      savedWorkspace({ id: 'ws-pinned-2', name: 'Two', roots: ['/b', '/a'], pinned: true }),
+    ])
+
+    await service.renameWorkspace('ws-pinned-2', 'Two')
+    expect(service.getSnapshot().activeWorkspaceId).toBe('ws-pinned-1')
+  })
+
+  it('detaches activeWorkspaceId when closing shrinks a workspace below two folders', async () => {
+    const service = makeService()
+    service.enableSessionPersistence()
+    await service.restoreWindowSession({
+      roots: ['/a', '/b'],
+      activeRoot: '/a',
+      workspaceId: 'ws-pinned',
+    })
+    expect(service.getSnapshot().activeWorkspaceId).toBe('ws-pinned')
+
+    await service.closeProject('/b')
+    expect(service.getSnapshot().activeWorkspaceId).toBeNull()
+    await vi.waitFor(() =>
+      expect(mockedSessionUpdateWindow).toHaveBeenLastCalledWith(['/a'], '/a', ['/a'], null),
     )
   })
 
@@ -669,14 +736,14 @@ describe('WorkspaceService.switchToWorkspace', () => {
     expect(snapshot.openProjects.map((project) => project.root)).toEqual(['/keep', '/new'])
     expect(snapshot.activeRoot).toBe('/new')
     expect(snapshot.expandedRoots).toEqual(['/new'])
-    expect(snapshot.activeWorkspaceId).toBe('ws-target')
+    expect(snapshot.activeWorkspaceId).toBeNull()
     expect(snapshot.workspaceNotice).toContain('1 of 3')
     expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
     expect(mockedSessionUpdateWindow).toHaveBeenCalledWith(
       ['/keep', '/new'],
       '/new',
       ['/new'],
-      'ws-target',
+      null,
     )
     expect(mockedSessionRemoveWorkspace).not.toHaveBeenCalled()
   })
@@ -760,5 +827,27 @@ describe('WorkspaceService session write serialization', () => {
 
     resolvers.shift()?.()
     await Promise.resolve()
+  })
+
+  it('skips redundant queued write when toggling back to the in-flight state', async () => {
+    const resolvers: Array<() => void> = []
+    mockedSessionUpdateWindow.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    const service = makeService()
+    service.enableSessionPersistence()
+
+    await service.openProject('/a')
+    // A is now in flight: ['/a'], '/a', ['/a'], null
+    service.setProjectExpanded('/a', false)
+    service.setProjectExpanded('/a', true)
+
+    resolvers.shift()?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(mockedSessionUpdateWindow).toHaveBeenCalledTimes(1)
   })
 })

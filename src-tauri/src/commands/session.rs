@@ -89,16 +89,22 @@ pub struct BootstrapResult {
 
 // ---- pure helpers ---------------------------------------------------------
 
-fn normalize_roots(roots: &[String]) -> Vec<String> {
+fn dedup_non_empty(roots: &[String], mut keep: impl FnMut(&str) -> bool) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut normalized = Vec::new();
     for root in roots {
-        if root.is_empty() || !seen.insert(root.clone()) {
+        if root.is_empty() || !seen.insert(root.as_str()) {
             continue;
         }
-        normalized.push(root.clone());
+        if keep(root.as_str()) {
+            normalized.push(root.clone());
+        }
     }
     normalized
+}
+
+fn normalize_roots(roots: &[String]) -> Vec<String> {
+    dedup_non_empty(roots, |_| true)
 }
 
 fn normalize_active_root(roots: &[String], active_root: Option<&str>) -> Option<String> {
@@ -114,17 +120,9 @@ fn normalize_expanded_roots(
     expanded_roots: Option<&[String]>,
 ) -> Option<Vec<String>> {
     let list = expanded_roots?;
-    let mut seen = std::collections::HashSet::new();
-    let mut normalized = Vec::new();
-    for root in list {
-        if root.is_empty() || !seen.insert(root.clone()) {
-            continue;
-        }
-        if roots.iter().any(|candidate| candidate == root) {
-            normalized.push(root.clone());
-        }
-    }
-    Some(normalized)
+    Some(dedup_non_empty(list, |root| {
+        roots.iter().any(|candidate| candidate.as_str() == root)
+    }))
 }
 
 fn normalize_workspace_id(workspace_id: Option<&str>) -> Option<String> {
@@ -205,16 +203,32 @@ fn sort_and_prune_workspaces(workspaces: &mut Vec<SavedWorkspace>) {
     });
 }
 
-/// Auto-track a multi-project workspace. Existing entries matched by signature
-/// keep their custom name and pinned flag. Returns whether the list changed.
-#[cfg(test)]
-pub fn upsert_auto_workspace(
-    workspaces: &mut Vec<SavedWorkspace>,
-    roots: &[String],
-    active_root: Option<&str>,
+fn apply_window_to_workspace(
+    existing: &mut SavedWorkspace,
+    roots: Vec<String>,
+    active_root: Option<String>,
+    expanded_roots: Option<Vec<String>>,
     now_ms: u64,
-) -> bool {
-    sync_workspace_from_window(workspaces, roots, active_root, None, None, now_ms)
+) {
+    existing.roots = roots;
+    existing.active_root = active_root;
+    if expanded_roots.is_some() {
+        existing.expanded_roots = expanded_roots;
+    }
+    existing.last_opened_at = now_ms;
+}
+
+fn prune_stale_workspace_ids(
+    windows: &mut BTreeMap<String, WindowSession>,
+    workspaces: &[SavedWorkspace],
+) {
+    for session in windows.values_mut() {
+        if let Some(id) = session.workspace_id.as_deref() {
+            if !workspaces.iter().any(|workspace| workspace.id == id) {
+                session.workspace_id = None;
+            }
+        }
+    }
 }
 
 /// Sync a window's multi-project state into saved workspaces.
@@ -241,42 +255,25 @@ pub fn sync_workspace_from_window(
     let workspace_id = normalize_workspace_id(workspace_id);
     let before = workspaces.clone();
 
-    if let Some(target_id) = workspace_id.as_deref() {
-        if let Some(target_index) = workspaces
-            .iter()
-            .position(|workspace| workspace.id == target_id && workspace.pinned)
-        {
-            let existing = &mut workspaces[target_index];
-            existing.roots = normalized;
-            existing.active_root = active_root;
-            if expanded_roots.is_some() {
-                existing.expanded_roots = expanded_roots;
-            }
-            existing.last_opened_at = now_ms;
-
-            // Remove any other unpinned entry that now duplicates the updated
-            // pinned workspace's root set.
-            workspaces.retain(|workspace| {
-                workspace.id == target_id
-                    || workspace.pinned
-                    || workspace_signature(&workspace.roots) != signature
-            });
-
-            sort_and_prune_workspaces(workspaces);
-            return *workspaces != before;
+    if let Some(target_id) = workspace_id
+        .as_deref()
+        .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id && workspace.pinned))
+    {
+        if let Some(existing) = workspaces.iter_mut().find(|workspace| workspace.id == target_id) {
+            apply_window_to_workspace(existing, normalized, active_root, expanded_roots, now_ms);
         }
-    }
-
-    if let Some(existing) = workspaces
+        // Remove any other unpinned entry that now duplicates the updated
+        // pinned workspace's root set.
+        workspaces.retain(|workspace| {
+            workspace.id == target_id
+                || workspace.pinned
+                || workspace_signature(&workspace.roots) != signature
+        });
+    } else if let Some(existing) = workspaces
         .iter_mut()
         .find(|workspace| workspace_signature(&workspace.roots) == signature)
     {
-        existing.roots = normalized;
-        existing.active_root = active_root;
-        if expanded_roots.is_some() {
-            existing.expanded_roots = expanded_roots;
-        }
-        existing.last_opened_at = now_ms;
+        apply_window_to_workspace(existing, normalized, active_root, expanded_roots, now_ms);
     } else {
         let id = stable_workspace_id(&signature);
         let name = default_workspace_name(&normalized);
@@ -638,6 +635,14 @@ pub fn session_update_window(
                 false
             }
         };
+        if workspaces_changed {
+            let SessionStore {
+                windows,
+                workspaces,
+                ..
+            } = &mut inner.store;
+            prune_stale_workspace_ids(windows, workspaces);
+        }
         inner.persist();
         workspaces_changed
     };
@@ -695,6 +700,12 @@ pub fn session_remove_workspace(
     let mut inner = state.lock();
     let removed = remove_workspace(&mut inner.store.workspaces, &id);
     if removed {
+        let SessionStore {
+            windows,
+            workspaces,
+            ..
+        } = &mut inner.store;
+        prune_stale_workspace_ids(windows, workspaces);
         inner.persist();
     }
     let workspaces = inner.store.workspaces.clone();
@@ -733,6 +744,15 @@ mod tests {
 
     fn roots(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn upsert_auto_workspace(
+        workspaces: &mut Vec<SavedWorkspace>,
+        roots: &[String],
+        active_root: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        sync_workspace_from_window(workspaces, roots, active_root, None, None, now_ms)
     }
 
     #[test]
@@ -1306,6 +1326,50 @@ mod tests {
         assert_eq!(
             normalize_expanded_roots(&project_roots, Some(&roots(&["/b", "", "/c", "/b", "/a"]))),
             Some(roots(&["/b", "/a"]))
+        );
+    }
+
+    #[test]
+    fn prune_stale_workspace_ids_clears_removed_references() {
+        let mut workspaces = Vec::new();
+        sync_workspace_from_window(
+            &mut workspaces,
+            &roots(&["/a", "/b"]),
+            Some("/a"),
+            None,
+            None,
+            10,
+        );
+        let kept_id = workspaces[0].id.clone();
+
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "main".to_string(),
+            WindowSession {
+                roots: roots(&["/a", "/b"]),
+                active_root: Some("/a".to_string()),
+                expanded_roots: None,
+                workspace_id: Some(kept_id.clone()),
+            },
+        );
+        windows.insert(
+            "win-2".to_string(),
+            WindowSession {
+                roots: roots(&["/x", "/y"]),
+                active_root: Some("/x".to_string()),
+                expanded_roots: None,
+                workspace_id: Some("ws-removed".to_string()),
+            },
+        );
+
+        prune_stale_workspace_ids(&mut windows, &workspaces);
+        assert_eq!(
+            windows.get("main").and_then(|s| s.workspace_id.as_deref()),
+            Some(kept_id.as_str())
+        );
+        assert_eq!(
+            windows.get("win-2").and_then(|s| s.workspace_id.as_deref()),
+            None
         );
     }
 }

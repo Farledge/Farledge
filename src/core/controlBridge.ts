@@ -190,6 +190,7 @@ async function handleReveal(ctx: Context, params: ControlRevealParams): Promise<
     throw new Error('Cannot resolve the file path inside the project')
   }
   ctx.uiSlots.requestSidebarView('explorer')
+  ctx.workspace.setProjectExpanded(root, true)
   const { selectedDir } = revealExplorerPath(root, relativePath)
   return {
     revealed: true,

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -217,7 +218,7 @@ export function ExplorerView() {
   const openProjects = workspace.openProjects
   const activeRoot = workspace.activeRoot
   const expandedRoots = workspace.expandedRoots
-  const expandedRootSet = new Set(expandedRoots)
+  const expandedRootSet = useMemo(() => new Set(expandedRoots), [expandedRoots])
   const showHidden = settings.explorer.showHiddenFiles
   const rowHeight = explorerRowHeightFromUi(settings.ui.fontSize)
 
@@ -343,11 +344,10 @@ export function ExplorerView() {
   // Keep each project's root expansion synced with WorkspaceService and load
   // any newly expanded project roots.
   useEffect(() => {
-    const expandedSet = new Set(expandedRoots)
     let mutated = false
     for (const project of openProjects) {
       const cache = ensureTreeCache(project.root)
-      const shouldExpand = expandedSet.has(project.root)
+      const shouldExpand = expandedRootSet.has(project.root)
       const isExpanded = cache.expanded.has(project.root)
       if (shouldExpand !== isExpanded) {
         if (shouldExpand) cache.expanded.add(project.root)
@@ -364,7 +364,7 @@ export function ExplorerView() {
       }
     }
     if (mutated) bump()
-  }, [openProjects, expandedRoots, loadDir, flushStaleForProject, bump])
+  }, [openProjects, expandedRootSet, loadDir, flushStaleForProject, bump])
 
   // Reload whenever dotfile visibility changes (Explorer toolbar, Settings modal
   // or another window). Skip the initial mount run to avoid double-fetching.
@@ -488,25 +488,27 @@ export function ExplorerView() {
     }
   }
 
+  const expandProjectRoot = (projectRoot: string, cache = ensureTreeCache(projectRoot)) => {
+    if (!cache.expanded.has(projectRoot)) {
+      cache.expanded.add(projectRoot)
+      if (!cache.dirs[projectRoot]?.loaded) void loadDir(projectRoot, projectRoot)
+      else flushStaleForProject(projectRoot)
+    }
+  }
+
   const handleProjectHeaderClick = (projectRoot: string) => {
     const cache = ensureTreeCache(projectRoot)
     if (activeRoot !== projectRoot) {
       ctx.workspace.switchProject(projectRoot)
       ctx.workspace.setProjectExpanded(projectRoot, true)
-      if (!cache.expanded.has(projectRoot)) {
-        cache.expanded.add(projectRoot)
-        if (!cache.dirs[projectRoot]?.loaded) void loadDir(projectRoot, projectRoot)
-        else flushStaleForProject(projectRoot)
-      }
+      expandProjectRoot(projectRoot, cache)
       bump()
       return
     }
     const nextExpanded = !expandedRootSet.has(projectRoot)
     ctx.workspace.setProjectExpanded(projectRoot, nextExpanded)
     if (nextExpanded) {
-      cache.expanded.add(projectRoot)
-      if (!cache.dirs[projectRoot]?.loaded) void loadDir(projectRoot, projectRoot)
-      else flushStaleForProject(projectRoot)
+      expandProjectRoot(projectRoot, cache)
     } else {
       cache.expanded.delete(projectRoot)
     }
