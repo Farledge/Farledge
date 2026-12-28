@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Farledge mark: an f leans over a high railing, looking down on hills and a low moon. -->
+  <!-- Keep in sync with src/components/FarledgeMark.tsx. -->
+  <defs>
+    <linearGradient id="sky" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ea7f50"/>
+      <stop offset="1" stop-color="#f3ac70"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+    <path d="M100 800C300 790 420 730 560 742S800 700 960 640V960H100z" fill="#cf5f40"/>
+    <path d="M100 880C340 850 560 850 700 800S880 790 960 770V960H100z" fill="#a63f33"/>
+    <circle cx="716" cy="640" r="50" fill="#fff0d2"/>
+    <path d="M90 490C363 483 647 479 940 482L940 458C647 453 363 452 90 458z" fill="#3a1a22"/>
+    <path d="M615 371C608 337 598 307 582 283C566 259 543 242 517 236C492 229 463 233 439 247C414 261 393 284 375 314C357 343 343 380 333 423C322 466 314 515 309 570C304 625 301 686 300 751C300 817 300 887 301 960L343 960C342 887 342 817 344 752C345 688 349 628 355 575C361 522 369 475 380 436C391 396 405 364 419 340C434 316 450 301 465 291C479 282 493 278 509 280C525 281 542 288 561 302C579 317 598 340 609 373z" fill="#3a1a22"/>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Simplified Farledge mark for 16-32 px: heavier strokes, larger moon, one hill. -->
+  <!-- Keep in sync with src/components/FarledgeMark.tsx. -->
+  <defs>
+    <linearGradient id="sky" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ea7f50"/>
+      <stop offset="1" stop-color="#f3ac70"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+    <path d="M100 860C400 850 620 800 960 720V960H100z" fill="#a63f33"/>
+    <circle cx="730" cy="650" r="82" fill="#fff0d2"/>
+    <path d="M90 438H940V506H90z" fill="#3a1a22"/>
+    <path d="M680 367C670 324 656 287 636 256C615 226 587 205 554 195C521 186 484 190 453 207C422 223 396 251 375 284C354 318 338 358 325 404C312 451 302 503 296 561C289 619 286 682 284 749C282 816 282 887 282 960L378 960C378 887 378 817 380 751C382 686 385 626 391 572C397 518 406 470 417 430C428 391 442 359 457 335C471 311 486 297 499 289C512 281 523 277 537 278C551 278 569 284 590 299C611 314 634 340 648 377z" fill="#3a1a22"/>
+  </g>
+</svg>
