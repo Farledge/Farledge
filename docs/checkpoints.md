@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **steps 1 and 2 of the plan (store and restore) are implemented** in `src-tauri/src/checkpoint/`. They are not connected to the app yet.
+Status: **steps 1 and 2 of the plan (store and restore) are implemented** in `src-tauri/src/checkpoint/`. The app only runs the startup cleanup so far; nothing creates checkpoints yet.
 
 ## Why
 
@@ -113,6 +113,14 @@ A checkpoint is not a single frozen moment: a file changed during the scan may b
 
 When Farledge launches the agent, **the agent starts only after the checkpoint finishes**. Farledge cannot enforce this for agents started in a terminal, so the UI offers **Save checkpoint** there.
 
+### Progress and cancelling
+
+Long operations report their phase, items and bytes, at most ten times a second. They can be cancelled between two files:
+
+- **Creating**: no checkpoint is made, and what was saved so far is deleted. Older checkpoints that were already removed to stay within the size limit do not come back.
+- **Restoring, before the first file**: nothing in the project has changed.
+- **Restoring, after that**: handled like an interruption, so the user can finish, undo or dismiss it. See below.
+
 ### What gets skipped
 
 The watcher's ignore list must not be reused. It contains names like `dist`, `target` and `coverage`, which are harmless to skip for screen updates but could be someone's real work folder.
@@ -188,7 +196,8 @@ Starting values, to be tuned on real folders:
 | Age | 30 days, since saved copies can hold private data | All methods |
 
 - When a project reaches its total size, remove the oldest checkpoints first. Low disk space does not remove any: new files are marked not protected instead. Never remove one that belongs to a running task or an unfinished restore.
-- Delete a blob only when no manifest, and no checkpoint being created, refers to it. While any manifest is unreadable, delete none.
+- Delete a blob only when no manifest, and no checkpoint being created, refers to it. While any manifest is unreadable, delete none. Unreadable manifests expire like others, based on the time in their ID.
+- Clean up after each new checkpoint, and for all projects when the app starts. Otherwise checkpoints of projects that are never opened again would not expire. An interrupted restore keeps the checkpoints it needs until it is settled.
 - Clones start out free, but hold on to old data as files change. They count toward the free space rule.
 - Use one lock per project, because several windows, or two copies of the app, can open the same folder.
 - Settings shows the space used and a **Clear checkpoints** button.
@@ -211,10 +220,11 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 
 1. **Store** (done): the trait, `copy-v1`, manifests, create, cleanup.
 2. **Restore** (done): streaming replace, recovery, conflict checks, trash on macOS.
-3. **Clone**: `clone-v1` on macOS, then Linux.
-4. **UI**: Save checkpoint, protection summary, What changed, Restore.
-5. **Compare**: before/after views for Markdown, tables and images.
-6. **Later**: agent launch integration, `chunks-v1`, ReFS cloning.
+3. **Progress, cancelling and startup cleanup** (done).
+4. **Clone**: `clone-v1` on macOS, then Linux.
+5. **UI**: Save checkpoint, protection summary, What changed, Restore.
+6. **Compare**: before/after views for Markdown, tables and images.
+7. **Later**: agent launch integration, `chunks-v1`, ReFS cloning.
 
 Steps 1 and 2 come before any UI. `copy` comes before `clone` because every platform needs it, and it is the simplest way to prove the safety rules.
 
@@ -228,5 +238,3 @@ Steps 1 and 2 come before any UI. `copy` comes before `clone` because every plat
 ## Open questions
 
 1. How should added files be moved to the trash on Windows and Linux?
-2. Creating a checkpoint and restoring cannot be cancelled and report no progress yet. Both are needed before the UI.
-3. Cleanup runs after each new checkpoint. It must also run at startup, or checkpoints of projects that are no longer used never expire.

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::control::{Phase, Progress};
 use super::manifest::{
     Entry, EntryKind, Manifest, NotProtected, Protection, RelPath, SavedFile, Stamp,
 };
@@ -208,7 +209,7 @@ impl CheckpointService {
     /// some files and folders. Nothing is changed.
     pub fn plan_restore(&self, id: &str, only: Option<&[RelPath]>) -> Result<RestorePlan> {
         let manifest = self.load(id)?;
-        let current = scan::scan(&self.root, &self.data_dir)?;
+        let current = scan::scan(&self.root, &self.data_dir, &self.control)?;
         let present: HashMap<&Path, Now> = current
             .found
             .iter()
@@ -242,7 +243,15 @@ impl CheckpointService {
         // the seemingly new "A.txt" would remove the original.
         let mut alias_ids = HashSet::new();
         let mut alias_names = HashSet::new();
-        for entry in &manifest.entries {
+        let total = manifest.entries.len() as u64;
+        for (index, entry) in manifest.entries.iter().enumerate() {
+            self.control.step(Progress {
+                phase: Phase::Comparing,
+                items: index as u64,
+                total_items: Some(total),
+                bytes: 0,
+                total_bytes: 0,
+            })?;
             let path = entry.path.0.as_path();
             let now = match present.get(path) {
                 Some(now) => now.clone(),
@@ -386,6 +395,9 @@ impl CheckpointService {
 
     /// Carry out a plan. The current state is saved first, so that this can be
     /// undone; if that is not possible, nothing is touched.
+    ///
+    /// Cancelling after the first file counts as an interruption: the restore
+    /// stays pending until it is finished, undone or dismissed.
     pub fn restore(&self, plan: &RestorePlan, unprotected: Unprotected) -> Result<RestoreReport> {
         let _lock = self.lock()?;
         let pending = self.read_journal()?;
@@ -395,6 +407,7 @@ impl CheckpointService {
         let before = self.create_locked(std::slice::from_ref(&plan.checkpoint))?;
         self.check_can_undo(plan, &before, unprotected)?;
         self.check_space(plan)?;
+        self.control.check()?;
 
         // When continuing an interrupted restore, undoing still means going
         // back to before it first started.
@@ -418,6 +431,17 @@ impl CheckpointService {
         let staging = self.dir.join("staging");
         platform::create_private_dir(&staging)?;
         let mut outcomes = Vec::with_capacity(plan.steps.len());
+        let size_of = |step: &Step| match &step.action {
+            Action::WriteFile { stamp, .. } => stamp.size,
+            _ => 0,
+        };
+        let mut progress = Progress {
+            phase: Phase::Restoring,
+            items: 0,
+            total_items: Some(plan.steps.len() as u64),
+            bytes: 0,
+            total_bytes: plan.steps.iter().map(size_of).sum(),
+        };
         for (_index, step) in plan.steps.iter().enumerate() {
             #[cfg(test)]
             if self.crash_after == Some(_index) {
@@ -435,6 +459,13 @@ impl CheckpointService {
                     .unwrap_or_else(|err| Outcome::Failed(err.to_string()))
             };
             outcomes.push((step.path.clone(), outcome));
+            progress.items += 1;
+            progress.bytes += size_of(step);
+            let cancelled = self.control.step(progress);
+            // Once every step is done there is nothing left to cancel.
+            if outcomes.len() < plan.steps.len() {
+                cancelled?;
+            }
         }
         // Last, because a read-only folder would block the steps inside it.
         for (step, (_, outcome)) in plan.steps.iter().zip(&mut outcomes) {

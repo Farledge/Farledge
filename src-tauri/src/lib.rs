@@ -68,6 +68,16 @@ pub fn run() {
         ])
         .setup(|app| {
             let session_dir = app.path().app_data_dir().ok();
+            if let Some(data_dir) = session_dir.clone() {
+                // Saved file versions can hold private data, so they must also
+                // expire for projects that are never opened again.
+                std::thread::spawn(move || {
+                    let limits = checkpoint::Limits::default();
+                    for (dir, err) in checkpoint::cleanup_all(&data_dir, &limits) {
+                        eprintln!("[farledge] checkpoint cleanup in {}: {err}", dir.display());
+                    }
+                });
+            }
             app.manage(SessionState::load(session_dir));
             if let Err(err) = ipc_control::start_control_server(app.handle().clone()) {
                 eprintln!("[farledge] local control server unavailable: {err}");

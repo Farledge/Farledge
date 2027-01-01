@@ -1,8 +1,8 @@
 use super::*;
 use crate::checkpoint::manifest::SkipReason;
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 struct Setup {
@@ -440,6 +440,149 @@ fn unreadable_manifests_stop_blob_removal() {
 
     fs::write(&path, original).unwrap();
     assert_eq!(read_saved(&service, &first, "a").unwrap(), b"one");
+}
+
+/// A control that records progress and cancels at the given report.
+fn recording(cancel_at: Option<(Phase, u64)>) -> (Control, Arc<Mutex<Vec<Progress>>>) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let control = Control::new(cancelled.clone(), {
+        let seen = seen.clone();
+        move |progress| {
+            seen.lock().unwrap().push(progress);
+            if cancel_at == Some((progress.phase, progress.items)) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    (control.report_always(), seen)
+}
+
+#[test]
+fn reports_progress_while_saving() {
+    let setup = Setup::new();
+    setup.write("a", [1; 10]);
+    setup.write("dir/b", [2; 20]);
+    let (control, seen) = recording(None);
+    setup
+        .service(limits())
+        .with_control(control)
+        .create(&[])
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].phase, Phase::Scanning);
+    let saving: Vec<_> = seen
+        .iter()
+        .filter(|progress| progress.phase == Phase::Saving)
+        .map(|progress| {
+            (
+                progress.items,
+                progress.total_items,
+                progress.bytes,
+                progress.total_bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        saving,
+        [
+            (0, Some(2), 0, 30),
+            (1, Some(2), 10, 30),
+            (2, Some(2), 30, 30)
+        ]
+    );
+}
+
+#[test]
+fn progress_is_limited_but_always_complete() {
+    let setup = Setup::new();
+    for n in 0..200 {
+        setup.write(&format!("f{n}"), [n as u8]);
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let control = Control::new(Arc::default(), {
+        let seen = seen.clone();
+        move |progress: Progress| seen.lock().unwrap().push(progress)
+    });
+    setup
+        .service(limits())
+        .with_control(control)
+        .create(&[])
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() < 100, "{} reports", seen.len());
+    assert_eq!(seen.last().unwrap().items, 200);
+}
+
+#[test]
+fn a_cancelled_checkpoint_leaves_nothing_behind() {
+    for at in [(Phase::Scanning, 0), (Phase::Saving, 1), (Phase::Saving, 2)] {
+        let setup = Setup::new();
+        setup.write("old", "old");
+        let first = setup.service(limits()).create(&[]).unwrap();
+        setup.write("new1", "1");
+        setup.write("new2", "2");
+        let (control, _) = recording(Some(at));
+        let service = setup.service(limits()).with_control(control);
+        assert!(matches!(
+            service.create(&[]),
+            Err(CheckpointError::Cancelled)
+        ));
+
+        let (left, unreadable) = service.list().unwrap();
+        assert_eq!((left.len(), unreadable.len()), (1, 0));
+        assert_eq!(setup.blob_count(&service), 1, "{at:?}");
+        assert_eq!(read_saved(&service, &first, "old").unwrap(), b"old");
+        // Not stuck in the cancelled state.
+        setup.service(limits()).create(&[]).unwrap();
+    }
+}
+
+#[test]
+fn startup_cleanup_covers_every_project() {
+    let data = tempfile::tempdir().unwrap();
+    assert!(cleanup_all(data.path(), &limits()).is_empty());
+    assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
+
+    let projects: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let services: Vec<_> = projects
+        .iter()
+        .map(|project| {
+            fs::write(project.path().join("a"), "a").unwrap();
+            CheckpointService::open(data.path(), project.path(), limits()).unwrap()
+        })
+        .collect();
+    let ids: Vec<_> = services
+        .iter()
+        .map(|service| service.create(&[]).unwrap().id)
+        .collect();
+    // 0: expired, and its folder is gone. 1: recent. 2: expired but in use.
+    // 3: unreadable and expired.
+    for index in [0, 2] {
+        rewrite_start(&services[index], &ids[index], 0);
+    }
+    let old = services[3].manifest_path("0000000001-1000").unwrap();
+    fs::rename(services[3].manifest_path(&ids[3]).unwrap(), &old).unwrap();
+    fs::write(&old, "{").unwrap();
+    fs::remove_dir_all(projects[0].path()).unwrap();
+    let in_use = services[2].lock().unwrap();
+    fs::write(data.path().join("checkpoints/unrelated"), "x").unwrap();
+
+    assert!(cleanup_all(data.path(), &limits()).is_empty());
+    let left = |index: usize| services[index].manifest_ids().unwrap().len();
+    assert_eq!([left(0), left(1), left(2), left(3)], [0, 1, 1, 0]);
+    let blobs = |index: usize| {
+        let dir = services[index].dir.join("blobs").join(CopyStore::ID);
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|item| fs::read_dir(item.unwrap().path()).unwrap().count())
+            .sum::<usize>()
+    };
+    assert_eq!([blobs(0), blobs(1), blobs(2), blobs(3)], [0, 1, 1, 0]);
+
+    drop(in_use);
+    cleanup_all(data.path(), &limits());
+    assert_eq!(left(2), 0);
 }
 
 #[test]

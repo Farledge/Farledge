@@ -229,6 +229,73 @@ fn a_crash_at_any_step_can_be_finished_or_undone() {
 }
 
 #[test]
+fn cancelling_a_restore_keeps_it_recoverable() {
+    use crate::checkpoint::Control;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // (phase, items, whether files may already have been restored)
+    for (phase, items, started) in [
+        (Phase::Scanning, 0, false),
+        (Phase::Saving, 1, false),
+        (Phase::Restoring, 1, true),
+        (Phase::Restoring, 3, true),
+    ] {
+        let setup = Setup::new();
+        example(&setup);
+        let id = setup.service().create(&[]).unwrap().id;
+        change_example(&setup);
+        let changed = setup.state();
+        let plan = setup.service().plan_restore(&id, None).unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let control = Control::new(cancelled.clone(), move |progress| {
+            if progress.phase == phase && progress.items == items {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        })
+        .report_always();
+        let service = setup.service().with_control(control);
+        assert!(matches!(
+            service.restore(&plan, Unprotected::Refuse),
+            Err(CheckpointError::Cancelled)
+        ));
+
+        let service = setup.service();
+        assert_eq!(service.has_pending_restore().unwrap(), started);
+        if started {
+            assert_ne!(setup.state(), changed);
+            let plan = service.plan_recovery(Recovery::Undo).unwrap();
+            service.restore(&plan, Unprotected::Refuse).unwrap();
+        }
+        assert_eq!(setup.state(), changed);
+    }
+}
+
+#[test]
+fn cancelling_after_the_last_step_changes_nothing() {
+    use crate::checkpoint::Control;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let setup = Setup::new();
+    setup.write("a", "before");
+    let id = setup.service().create(&[]).unwrap().id;
+    setup.write("a", "after");
+    let plan = setup.service().plan_restore(&id, None).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let control = Control::new(cancelled.clone(), move |progress| {
+        if progress.phase == Phase::Restoring {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    });
+    let service = setup.service().with_control(control);
+    service.restore(&plan, Unprotected::Refuse).unwrap();
+    assert_eq!(setup.read("a"), "before");
+    assert!(!service.has_pending_restore().unwrap());
+}
+
+#[test]
 fn checkpoints_needed_for_recovery_are_never_removed() {
     let setup = Setup::new();
     setup.write("a", [1; 100]);

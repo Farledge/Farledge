@@ -5,8 +5,10 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use super::control::{Control, Phase, Progress};
 use super::manifest::{NotProtected, RelPath, SkipReason, Skipped, Stamp};
 use super::platform;
+use super::service::Result;
 use crate::commands::fs::is_temp_file_name;
 
 pub enum FoundKind {
@@ -99,7 +101,7 @@ pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
 /// Fails only when the root itself cannot be listed. `own_data` is Farledge's
 /// checkpoint folder, which sits inside the project when that is e.g. the home
 /// folder.
-pub fn scan(root: &Path, own_data: &Path) -> io::Result<Scan> {
+pub fn scan(root: &Path, own_data: &Path, control: &Control) -> Result<Scan> {
     let mut result = Scan {
         found: Vec::new(),
         skipped: Vec::new(),
@@ -108,9 +110,16 @@ pub fn scan(root: &Path, own_data: &Path) -> io::Result<Scan> {
     let mut pending: Vec<(PathBuf, Option<usize>)> = vec![(PathBuf::new(), None)];
 
     while let Some((parent, index)) = pending.pop() {
+        control.step(Progress {
+            phase: Phase::Scanning,
+            items: result.found.len() as u64,
+            total_items: None,
+            bytes: 0,
+            total_bytes: 0,
+        })?;
         let listing = match (fs::read_dir(root.join(&parent)), index) {
             (Ok(listing), _) => listing,
-            (Err(err), None) => return Err(err),
+            (Err(err), None) => return Err(err.into()),
             (Err(_), Some(index)) => {
                 result.found[index].kind = FoundKind::Directory {
                     unlisted: Some(NotProtected::Unreadable),
@@ -200,7 +209,8 @@ pub fn scan(root: &Path, own_data: &Path) -> io::Result<Scan> {
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     "The project folder could not be listed completely",
-                ));
+                )
+                .into());
             };
             result.found[index].kind = FoundKind::Directory {
                 unlisted: Some(NotProtected::Unreadable),

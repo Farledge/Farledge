@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::control::{Control, Phase, Progress};
 use super::manifest::{
     path_bytes, Entry, EntryKind, Manifest, NotProtected, Protection, RelPath, SavedFile, Stamp,
     MANIFEST_VERSION,
@@ -18,6 +19,7 @@ use super::store::{hash_file, CopyStore, SaveError, SnapshotStore};
 
 const MB: u64 = 1024 * 1024;
 const GB: u64 = 1024 * MB;
+const PROJECT_ID_LEN: usize = 32;
 const SAVE_ATTEMPTS: u32 = 3;
 /// Longer than the timestamp step of common local filesystems. Two writes
 /// closer together than one step can leave identical timestamps.
@@ -49,6 +51,8 @@ impl Default for Limits {
 pub enum CheckpointError {
     /// Another window or app instance is changing this project's checkpoints.
     Busy,
+    /// Stopped through `Control`.
+    Cancelled,
     /// No such checkpoint.
     NotFound,
     /// An interrupted restore must be finished, undone or dismissed first.
@@ -73,6 +77,7 @@ impl fmt::Display for CheckpointError {
                 "Checkpoints for this project are in use by another window"
             ),
             Self::NotFound => write!(f, "Checkpoint not found"),
+            Self::Cancelled => write!(f, "Cancelled"),
             Self::RestorePending => write!(f, "An earlier restore was interrupted"),
             Self::ChangedSincePlan(paths) => {
                 write!(f, "{} item(s) changed in the meantime", paths.len())
@@ -139,6 +144,7 @@ pub struct CheckpointService {
     /// In order of preference.
     stores: Vec<Box<dyn SnapshotStore>>,
     limits: Limits,
+    pub(super) control: Control,
     pub(super) trash: Box<TrashFn>,
     /// Makes a restore stop as if the app had crashed after this many steps.
     #[cfg(test)]
@@ -173,7 +179,17 @@ impl CheckpointService {
         platform::create_private_dir(&app_data_dir.join("checkpoints"))?;
         let data_dir = app_data_dir.join("checkpoints").canonicalize()?;
         let id = blake3::hash(&path_bytes(&root)).to_hex();
-        let dir = data_dir.join(&id[..32]);
+        let dir = data_dir.join(&id[..PROJECT_ID_LEN]);
+        Self::open_dir(data_dir, dir, root, limits)
+    }
+
+    /// Follow and stop operations of this service.
+    pub fn with_control(mut self, control: Control) -> Self {
+        self.control = control;
+        self
+    }
+
+    fn open_dir(data_dir: PathBuf, dir: PathBuf, root: PathBuf, limits: Limits) -> Result<Self> {
         platform::create_private_dir(&dir)?;
         platform::create_private_dir(&dir.join("manifests"))?;
         platform::create_private_dir(&dir.join("blobs"))?;
@@ -184,6 +200,7 @@ impl CheckpointService {
             dir,
             stores: vec![Box::new(copies)],
             limits,
+            control: Control::default(),
             trash: Box::new(crate::commands::fs::move_to_trash),
             #[cfg(test)]
             crash_after: None,
@@ -198,6 +215,15 @@ impl CheckpointService {
     }
 
     pub(super) fn create_locked(&self, keep: &[String]) -> Result<Manifest> {
+        let result = self.save_project(keep);
+        if matches!(result, Err(CheckpointError::Cancelled)) {
+            // Free the space now. If this fails, the next checkpoint does it.
+            let _ = self.sweep_unused();
+        }
+        result
+    }
+
+    fn save_project(&self, keep: &[String]) -> Result<Manifest> {
         let keep = &self.with_pending(keep)?[..];
         let (existing, unreadable) = self.load_all()?;
         let mut draft = Draft {
@@ -212,7 +238,7 @@ impl CheckpointService {
 
         let started_ns = now_ns();
         let id = self.next_id(started_ns)?;
-        let scan = scan::scan(&self.root, &self.data_dir)?;
+        let scan = scan::scan(&self.root, &self.data_dir, &self.control)?;
 
         let mut entries = Vec::with_capacity(scan.found.len());
         let mut to_save = Vec::new();
@@ -279,7 +305,17 @@ impl CheckpointService {
 
         // Smallest first, so that limits leave as few files out as possible.
         to_save.sort_by(|a, b| (a.0.size, &a.1).cmp(&(b.0.size, &b.1)));
+        let mut progress = Progress {
+            phase: Phase::Saving,
+            items: 0,
+            total_items: Some(to_save.len() as u64),
+            bytes: 0,
+            total_bytes: to_save.iter().map(|(stamp, ..)| stamp.size).sum(),
+        };
+        self.control.step(progress)?;
         for (stamp, path, mode, readonly) in to_save {
+            progress.items += 1;
+            progress.bytes += stamp.size;
             match self.save_file(&self.root.join(&path.0), stamp, &mut draft)? {
                 SaveOutcome::Done(stamp, protection) => entries.push(Entry {
                     path,
@@ -289,6 +325,7 @@ impl CheckpointService {
                 }),
                 SaveOutcome::Vanished => {}
             }
+            self.control.step(progress)?;
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -579,7 +616,7 @@ impl CheckpointService {
     }
 
     fn remove_expired(&self, keep: &[String]) -> Result<CleanupReport> {
-        let (mut manifests, unreadable) = self.load_all()?;
+        let (manifests, mut unreadable) = self.load_all()?;
         let max_age = i64::try_from(self.limits.max_age.as_nanos()).unwrap_or(i64::MAX);
         let oldest_allowed = now_ns().saturating_sub(max_age);
         let mut removed = Vec::new();
@@ -590,17 +627,40 @@ impl CheckpointService {
                 removed.push(manifest.id.clone());
             }
         }
+        // The ID contains the time too. Otherwise a damaged manifest would keep
+        // private data forever.
+        unreadable.retain(|id| {
+            let created_ns = id
+                .split_once('-')
+                .and_then(|(_, ms)| ms.parse::<i64>().ok())
+                .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000));
+            let expired = created_ns < oldest_allowed && !keep.contains(id);
+            let is_removed = expired
+                && self
+                    .manifest_path(id)
+                    .is_ok_and(|path| fs::remove_file(path).is_ok());
+            if is_removed {
+                removed.push(id.clone());
+            }
+            !is_removed
+        });
         if !removed.is_empty() {
             platform::sync_dir(&self.dir.join("manifests"))?;
         }
-        if unreadable.is_empty() {
-            manifests.retain(|manifest| !removed.contains(&manifest.id));
-            self.sweep_except(&self.blobs_of(&manifests, BlobSet::default()))?;
-        }
+        self.sweep_unused()?;
         Ok(CleanupReport {
             removed,
             unreadable,
         })
+    }
+
+    /// Delete saved versions that no manifest refers to, if that is certain.
+    fn sweep_unused(&self) -> Result<()> {
+        let (manifests, unreadable) = self.load_all()?;
+        if unreadable.is_empty() {
+            self.sweep_except(&self.blobs_of(&manifests, BlobSet::default()))?;
+        }
+        Ok(())
     }
 
     fn manifest_path(&self, id: &str) -> Result<PathBuf> {
@@ -673,6 +733,46 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     drop(file);
     fs::rename(&temp, path)?;
     platform::sync_dir(dir)
+}
+
+/// Remove expired checkpoints of every project, including ones whose folder is
+/// gone. Meant to run in the background when the app starts. Problems with one
+/// project do not stop the others; they are returned.
+pub fn cleanup_all(app_data_dir: &Path, limits: &Limits) -> Vec<(PathBuf, CheckpointError)> {
+    let mut problems = Vec::new();
+    let data_dir = app_data_dir.join("checkpoints");
+    let projects = match fs::read_dir(&data_dir) {
+        Ok(projects) => projects,
+        // No checkpoint was ever made.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return problems,
+        Err(err) => return vec![(data_dir, err.into())],
+    };
+    for project in projects.flatten() {
+        let name = project.file_name();
+        let is_project = project.file_type().is_ok_and(|kind| kind.is_dir())
+            && name.len() == PROJECT_ID_LEN
+            && name
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if !is_project {
+            continue;
+        }
+        let dir = project.path();
+        // Cleaning up does not involve the project folder itself.
+        let result = CheckpointService::open_dir(
+            data_dir.clone(),
+            dir.clone(),
+            PathBuf::new(),
+            limits.clone(),
+        )
+        .and_then(|service| service.cleanup(&[]));
+        match result {
+            // Whoever is using it cleans up as well.
+            Ok(_) | Err(CheckpointError::Busy) => {}
+            Err(err) => problems.push((dir, err)),
+        }
+    }
+    problems
 }
 
 fn changed_just_now(stamp: &Stamp) -> bool {
