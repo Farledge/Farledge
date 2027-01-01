@@ -124,3 +124,71 @@ export function findAdjacentPane(node: LayoutNode, targetPaneId: string): string
   if (index < 0 || ordered.length <= 1) return null
   return ordered[index - 1] ?? ordered[index + 1] ?? null
 }
+
+export interface NormalizedRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface PaneGeometry {
+  paneId: string
+  rect: NormalizedRect
+}
+
+export interface DividerGeometry {
+  id: string
+  direction: SplitDirection
+  ratio: number
+  /** Bounding box of the owning split branch, in [0, 1] fractions of the layout container. */
+  branchRect: NormalizedRect
+}
+
+export interface LayoutGeometry {
+  panes: PaneGeometry[]
+  dividers: DividerGeometry[]
+}
+
+/**
+ * Flatten a split layout tree into normalized [0, 1] rectangles for every leaf
+ * pane and every split divider.
+ *
+ * Rendering panes as flat, keyed siblings positioned by these rects keeps React
+ * from unmounting surviving panes whenever a sibling splits or collapses.
+ */
+export function computeLayoutGeometry(
+  node: LayoutNode,
+  ratioOverrides?: ReadonlyMap<string, number>,
+): LayoutGeometry {
+  const panes: PaneGeometry[] = []
+  const dividers: DividerGeometry[] = []
+
+  const visit = (current: LayoutNode, rect: NormalizedRect) => {
+    if (current.type === 'leaf') {
+      panes.push({ paneId: current.paneId, rect })
+      return
+    }
+
+    const ratio = clampSplitRatio(ratioOverrides?.get(current.id) ?? current.ratio)
+    dividers.push({
+      id: current.id,
+      direction: current.direction,
+      ratio,
+      branchRect: rect,
+    })
+
+    if (current.direction === 'horizontal') {
+      const firstW = rect.w * ratio
+      visit(current.first, { x: rect.x, y: rect.y, w: firstW, h: rect.h })
+      visit(current.second, { x: rect.x + firstW, y: rect.y, w: rect.w - firstW, h: rect.h })
+    } else {
+      const firstH = rect.h * ratio
+      visit(current.first, { x: rect.x, y: rect.y, w: rect.w, h: firstH })
+      visit(current.second, { x: rect.x, y: rect.y + firstH, w: rect.w, h: rect.h - firstH })
+    }
+  }
+
+  visit(node, { x: 0, y: 0, w: 1, h: 1 })
+  return { panes, dividers }
+}

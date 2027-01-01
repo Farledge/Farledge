@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Context } from 'cordis'
 import type { Tab } from '../../core/services/tabs'
 
@@ -7,26 +7,29 @@ import type { Tab } from '../../core/services/tabs'
  * stay synced while the same file is edited in another split pane.
  */
 export function useLiveDraft(ctx: Context, tab: Tab, enabled: boolean): string | undefined {
-  const [liveDraft, setLiveDraft] = useState<string | null>(null)
+  const [, setTick] = useState(0)
+  const latestDraft = enabled && tab.dirty ? ctx.tabs.getDraft(tab.id, tab.root) : undefined
+  const renderedDraftRef = useRef(latestDraft)
+  renderedDraftRef.current = latestDraft
 
   useEffect(() => {
-    if (!enabled) {
-      setLiveDraft(null)
-      return
-    }
+    if (!enabled) return
     let frame = 0
-    let latest: string | null = null
     let cancelled = false
 
     const off = ctx.tabs.onDraftChange((payload) => {
       if (payload.root !== tab.root || payload.tabId !== tab.id) return
-      latest = payload.text
       if (frame) return
       frame = window.requestAnimationFrame(() => {
         frame = 0
-        if (!cancelled) setLiveDraft(latest)
+        if (!cancelled) setTick((value) => value + 1)
       })
     })
+
+    // Close the tiny window where a draft changes between render and subscribing.
+    if (tab.dirty && ctx.tabs.getDraft(tab.id, tab.root) !== renderedDraftRef.current) {
+      setTick((value) => value + 1)
+    }
 
     return () => {
       cancelled = true
@@ -36,12 +39,7 @@ export function useLiveDraft(ctx: Context, tab: Tab, enabled: boolean): string |
       }
       off()
     }
-  }, [ctx, enabled, tab.root, tab.id])
+  }, [ctx, enabled, tab.root, tab.id, tab.dirty])
 
-  useEffect(() => {
-    if (!tab.dirty) setLiveDraft(null)
-  }, [tab.dirty, tab.externalRevision])
-
-  if (!tab.dirty) return undefined
-  return liveDraft ?? ctx.tabs.getDraft(tab.id, tab.root)
+  return latestDraft
 }

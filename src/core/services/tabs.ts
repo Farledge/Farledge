@@ -194,6 +194,25 @@ function paneTabKey(paneId: string, tabId: string): string {
   return `${paneId}\0${tabId}`
 }
 
+function insertTabIdAt(
+  tabIds: readonly string[],
+  tabId: string,
+  targetIndex: number | undefined,
+): string[] {
+  const existingIndex = tabIds.indexOf(tabId)
+  const without = tabIds.filter((item) => item !== tabId)
+  let insertAt: number
+  if (targetIndex !== undefined) {
+    const adjusted =
+      existingIndex >= 0 && targetIndex > existingIndex ? targetIndex - 1 : targetIndex
+    insertAt = Math.max(0, Math.min(without.length, adjusted))
+  } else {
+    insertAt = existingIndex >= 0 ? existingIndex : without.length
+  }
+  without.splice(insertAt, 0, tabId)
+  return without
+}
+
 function createPaneState(id: string): TabPaneState {
   return {
     id,
@@ -616,14 +635,19 @@ export class TabService extends Service {
     paneId?: string,
   ): T | undefined {
     if (paneId) {
-      const exact = map.get(paneTabKey(paneId, tabId))
-      if (exact) return exact
+      return map.get(paneTabKey(paneId, tabId))
     }
-    const activeMatch = map.get(paneTabKey(bucket.activePaneId, tabId))
-    if (activeMatch) return activeMatch
-    for (const id of bucket.panes.keys()) {
-      const match = map.get(paneTabKey(id, tabId))
-      if (match) return match
+    const activePane = bucket.panes.get(bucket.activePaneId)
+    const preferredPane = activePane?.tabIds.includes(tabId)
+      ? activePane
+      : this.findPaneHoldingTab(bucket, tabId)
+    if (preferredPane) {
+      const scopedMatch = map.get(paneTabKey(preferredPane.id, tabId))
+      if (scopedMatch) return scopedMatch
+      const hasOtherScoped = [...bucket.panes.keys()].some(
+        (id) => id !== preferredPane.id && map.has(paneTabKey(id, tabId)),
+      )
+      return hasOtherScoped ? undefined : map.get(tabId)
     }
     return map.get(tabId)
   }
@@ -990,10 +1014,12 @@ export class TabService extends Service {
       const newPane = createPaneState(newPaneId)
       newPane.tabIds = [tabId]
       newPane.activeTabId = tabId
-      if (inheritedMode !== tab.mode) newPane.modes.set(tabId, inheritedMode)
+      newPane.modes.set(tabId, inheritedMode)
 
-      this.removeTabFromPane(bucket, sourcePane, tabId)
+      // Register the new pane before removing from source so syncBaseTabModeIfSingle
+      // sees the true holder count and never flips the base tab mode prematurely.
       bucket.panes.set(newPaneId, newPane)
+      this.removeTabFromPane(bucket, sourcePane, tabId)
       bucket.layout = splitLeaf(
         bucket.layout,
         targetPane.id,
@@ -1009,32 +1035,32 @@ export class TabService extends Service {
     }
 
     if (sourcePane.id === targetPane.id) {
-      const currentIndex = targetPane.tabIds.indexOf(tabId)
-      if (currentIndex < 0) return
-      const desired = options.targetIndex ?? targetPane.tabIds.length
-      const next = targetPane.tabIds.filter((item) => item !== tabId)
-      const adjusted = desired > currentIndex ? desired - 1 : desired
-      const clamped = Math.max(0, Math.min(next.length, adjusted))
-      next.splice(clamped, 0, tabId)
-      targetPane.tabIds = next
+      if (options.targetIndex === undefined) {
+        if (targetPane.activeTabId === tabId && bucket.activePaneId === targetPane.id) return
+        targetPane.activeTabId = tabId
+        bucket.activePaneId = targetPane.id
+        this.commit()
+        return
+      }
+      if (!targetPane.tabIds.includes(tabId)) return
+      targetPane.tabIds = insertTabIdAt(targetPane.tabIds, tabId, options.targetIndex)
       targetPane.activeTabId = tabId
       bucket.activePaneId = targetPane.id
       this.commit()
       return
     }
 
-    this.removeTabFromPane(bucket, sourcePane, tabId)
-    const without = targetPane.tabIds.filter((item) => item !== tabId)
-    const insertAt =
-      options.targetIndex !== undefined
-        ? Math.max(0, Math.min(without.length, options.targetIndex))
-        : without.length
-    without.splice(insertAt, 0, tabId)
-    targetPane.tabIds = without
+    const targetAlreadyHadTab = targetPane.tabIds.includes(tabId)
+    const targetMode = targetAlreadyHadTab
+      ? (targetPane.modes.get(tabId) ?? tab.mode)
+      : inheritedMode
+    // Attach to target with an explicit mode override before removing from source
+    // so syncBaseTabModeIfSingle sees the true holders and never drops target's mode.
+    targetPane.tabIds = insertTabIdAt(targetPane.tabIds, tabId, options.targetIndex)
     targetPane.activeTabId = tabId
-    if (inheritedMode !== tab.mode) targetPane.modes.set(tabId, inheritedMode)
-    else targetPane.modes.delete(tabId)
+    targetPane.modes.set(tabId, targetMode)
 
+    this.removeTabFromPane(bucket, sourcePane, tabId)
     this.collapsePaneIfEmpty(bucket, sourcePane.id)
     bucket.activePaneId = targetPane.id
     this.commit()

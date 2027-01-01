@@ -1198,4 +1198,97 @@ describe('TabService split panes', () => {
     expect(service.getSnapshot().panes).toHaveLength(1)
     expect(service.getSnapshot().tabs).toEqual([])
   })
+
+  it('preserves per-pane modes and target order across moveTabToPane splits and drops', () => {
+    const a = openTextTab('/repo', 'docs/a.md')
+    const b = openTextTab('/repo', 'docs/b.md')
+    const pane1 = service.getSnapshot().activePaneId
+
+    // Split a.md into pane2: pane1 stays view, pane2 switches to edit.
+    const pane2 = service.splitPane('horizontal', { tabId: a.id, mode: 'duplicate' })!
+    service.setMode(a.id, 'edit', '/repo', pane2)
+    expect(service.getSnapshot().panes.find((p) => p.id === pane1)?.tabs.find((t) => t.id === a.id)?.mode).toBe('view')
+    expect(service.getSnapshot().panes.find((p) => p.id === pane2)?.tabs.find((t) => t.id === a.id)?.mode).toBe('edit')
+
+    // Drag a.md (view) from pane1 to split pane2 vertically -> new pane3 must stay view.
+    service.moveTabToPane(a.id, pane2, {
+      sourcePaneId: pane1,
+      splitDirection: 'vertical',
+      splitSide: 'second',
+    })
+    const pane3 = service.getSnapshot().activePaneId
+    expect(service.getSnapshot().panes.find((p) => p.id === pane3)?.tabs[0].mode).toBe('view')
+    expect(service.getSnapshot().panes.find((p) => p.id === pane2)?.tabs[0].mode).toBe('edit')
+
+    // Moving a.md (view) from pane3 onto pane2 keeps pane2's existing edit mode.
+    service.moveTabToPane(a.id, pane2, { sourcePaneId: pane3 })
+    expect(service.getSnapshot().panes.find((p) => p.id === pane2)?.tabs.find((t) => t.id === a.id)?.mode).toBe('edit')
+
+    // Same-pane body-center drop (no targetIndex) must not reorder b.md to the end.
+    const c = openTextTab('/repo', 'docs/c.md')
+    service.moveTabToPane(a.id, pane1, { sourcePaneId: pane2, targetIndex: 0 })
+    const leftPane = service.getSnapshot().panes.find((p) => p.id === pane1)!
+    expect(leftPane.tabs.map((t) => t.id)).toEqual([a.id, b.id])
+    service.moveTabToPane(a.id, pane1, { sourcePaneId: pane1 })
+    expect(service.getSnapshot().panes.find((p) => p.id === pane1)?.tabs.map((t) => t.id)).toEqual([a.id, b.id])
+
+    // Moving a duplicate tab after its own position in targetPane inserts accurately.
+    const pane4 = service.splitPane('horizontal', { tabId: a.id, mode: 'duplicate' })!
+    service.moveTabToPane(c.id, pane1, { sourcePaneId: pane2, targetIndex: 2 })
+    // pane1 now has [a, b, c]; drop pane4's duplicate `a` at index 2 (after `b`).
+    service.moveTabToPane(a.id, pane1, { sourcePaneId: pane4, targetIndex: 2 })
+    expect(service.getSnapshot().panes.find((p) => p.id === pane1)?.tabs.map((t) => t.id)).toEqual([b.id, a.id, c.id])
+
+    // Moving a non-duplicate tab (edit) into a pane without it must keep edit even when a third pane holds it as view.
+    const d = openTextTab('/repo', 'docs/d.md')
+    const dPane1 = service.getSnapshot().activePaneId
+    const dPane2 = service.splitPane('horizontal', { paneId: dPane1, tabId: d.id, mode: 'duplicate' })!
+    const dPane3 = service.splitPane('vertical', { paneId: dPane2, mode: 'empty' })!
+    service.setMode(d.id, 'edit', '/repo', dPane1)
+    service.setMode(d.id, 'view', '/repo', dPane2)
+    service.moveTabToPane(d.id, dPane3, { sourcePaneId: dPane1 })
+    expect(service.getSnapshot().panes.find((p) => p.id === dPane3)?.tabs.find((t) => t.id === d.id)?.mode).toBe('edit')
+    expect(service.getSnapshot().panes.find((p) => p.id === dPane2)?.tabs.find((t) => t.id === d.id)?.mode).toBe('view')
+  })
+
+  it('never falls back to another pane selection provider or reveal handler', () => {
+    const a = openTextTab('/repo', 'docs/note.md')
+    const leftPaneId = service.getSnapshot().activePaneId
+    const rightPaneId = service.splitPane('horizontal', { tabId: a.id, mode: 'duplicate' })!
+
+    const leftReveal = vi.fn()
+    service.setRevealHandler(a.id, leftReveal, '/repo', leftPaneId)
+    service.setSelectionProvider(
+      a.id,
+      () => ({ startLine: 12, endLine: 14, hasSelection: true, getText: () => 'left' }),
+      '/repo',
+      leftPaneId,
+    )
+
+    // rightPane has no handler/provider yet: must not borrow leftPane's.
+    expect(service.getSelection(a.id, '/repo', rightPaneId)).toBeNull()
+    expect(service.getSelection(a.id, '/repo')).toBeNull()
+
+    service.revealLine(a.id, 30, 32, '/repo', rightPaneId)
+    expect(leftReveal).not.toHaveBeenCalled()
+    expect(service.consumePendingReveal(a.id, '/repo', rightPaneId)).toEqual({
+      startLine: 30,
+      endLine: 32,
+    })
+
+    // Omitted paneId while active pane holds the tab without a handler must queue for active pane.
+    service.revealLine(a.id, 50, 52, '/repo')
+    expect(leftReveal).not.toHaveBeenCalled()
+    expect(service.consumePendingReveal(a.id, '/repo', rightPaneId)).toEqual({
+      startLine: 50,
+      endLine: 52,
+    })
+
+    // Active pane does NOT hold the tab, holder (rightPane) has no provider: must not borrow leftPane's.
+    const emptyPaneId = service.splitPane('vertical', { paneId: rightPaneId, mode: 'empty' })!
+    service.focusPane(emptyPaneId)
+    // Make rightPane the first non-active holder without a scoped provider while leftPane has one.
+    expect(service.getSelection(a.id, '/repo', rightPaneId)).toBeNull()
+    expect(service.getSelection(a.id, '/repo', emptyPaneId)).toBeNull()
+  })
 })

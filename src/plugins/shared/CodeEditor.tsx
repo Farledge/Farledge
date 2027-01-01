@@ -62,7 +62,7 @@ function applyExternalReload(
   try {
     view.dispatch({
       changes: { from: start, to: currentEnd, insert },
-      annotations: Transaction.remote.of(true),
+      annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
     })
   } finally {
     applyingRef.current = false

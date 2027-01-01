@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { BookOpen, Columns2, Pencil, Rows2, Save, X } from 'lucide-react'
 import { confirmAction } from '../core/dialog'
 import { useCordis } from '../core/hooks/useCordis'
@@ -8,6 +8,7 @@ import { copyToClipboard, formatFileRef } from '../lib/contextFormat'
 import { isMacPlatform, shortcutLabel } from '../lib/format'
 import { fileIconSpec } from './FileIcon'
 import { TabContextMenu } from './TabContextMenuPanel'
+import { acquireBodyDragLock } from './pointerDrag'
 import type { TabContextMenuActionId } from './tabContextMenu'
 import {
   DRAG_THRESHOLD_PX,
@@ -47,7 +48,15 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
   const ctx = useCordis()
   const drag = useTabDrag()
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const cleanupDragRef = useRef<(() => void) | null>(null)
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null)
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.()
+      cleanupDragRef.current = null
+    }
+  }, [])
   const activeTab = pane.tabs.find((tab) => tab.id === pane.activeTabId)
   const handler = activeTab ? ctx.fileHandlers.get(activeTab.handlerId) : undefined
 
@@ -164,18 +173,30 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
     // Ignore clicks on the close button.
     if (event.target instanceof Element && event.target.closest('button')) return
 
+    cleanupDragRef.current?.()
+
+    const pointerId = event.pointerId
     const startX = event.clientX
     const startY = event.clientY
     let dragging = false
+    let finished = false
+    // Disable iframe pointer-events immediately so a fast swipe within the first
+    // few pixels cannot lose pointermove/pointerup into an adjacent HTML preview.
+    const releaseDragLock = acquireBodyDragLock()
 
     const finish = (cancelled: boolean) => {
+      if (finished) return
+      finished = true
+      cleanupDragRef.current = null
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('blur', onBlur)
       window.removeEventListener('keydown', onKeyDown)
-      document.body.style.userSelect = ''
+      releaseDragLock()
       const latest = getTabDrag()
-      setTabDrag(null)
+      const ownsDrag = latest?.tabId === tab.id && latest.sourcePaneId === paneId
+      if (dragging || ownsDrag) setTabDrag(null)
       if (!dragging || cancelled || !latest?.hoverTarget) return
 
       const target = latest.hoverTarget
@@ -196,13 +217,13 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
     }
 
     const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return
       const dx = moveEvent.clientX - startX
       const dy = moveEvent.clientY - startY
       if (!dragging) {
         if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
         dragging = true
         setContextMenu(null)
-        document.body.style.userSelect = 'none'
       }
       const hoverTarget = findDropTargetAt(moveEvent.clientX, moveEvent.clientY)
       setTabDrag({
@@ -216,8 +237,15 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
       })
     }
 
-    const onUp = () => finish(false)
-    const onCancel = () => finish(true)
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return
+      finish(false)
+    }
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return
+      finish(true)
+    }
+    const onBlur = () => finish(true)
     const onKeyDown = (keyEvent: KeyboardEvent) => {
       if (keyEvent.key === 'Escape') {
         keyEvent.preventDefault()
@@ -225,9 +253,11 @@ export function TabBar({ paneId, pane, isActivePane, isSplit }: TabBarProps) {
       }
     }
 
+    cleanupDragRef.current = () => finish(true)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('blur', onBlur)
     window.addEventListener('keydown', onKeyDown)
   }
 

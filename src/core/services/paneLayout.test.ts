@@ -4,6 +4,7 @@ import {
   MIN_SPLIT_RATIO,
   clampSplitRatio,
   collectPaneIds,
+  computeLayoutGeometry,
   containsPane,
   createSingleLayout,
   findAdjacentPane,
@@ -75,5 +76,35 @@ describe('paneLayout', () => {
     expect(findAdjacentPane(layout, 'pane-2')).toBe('pane-1')
     expect(findAdjacentPane(layout, 'pane-3')).toBe('pane-2')
     expect(findAdjacentPane(layout, 'missing')).toBeNull()
+  })
+
+  it('computes normalized geometry for single, nested, and left-then-right-then-left splits', () => {
+    const single = createSingleLayout('pane-1')
+    expect(computeLayoutGeometry(single)).toEqual({
+      panes: [{ paneId: 'pane-1', rect: { x: 0, y: 0, w: 1, h: 1 } }],
+      dividers: [],
+    })
+
+    let layout: LayoutNode = createSingleLayout('pane-1')
+    layout = splitLeaf(layout, 'pane-1', 'pane-2', 'horizontal', 'split-1')
+    layout = splitLeaf(layout, 'pane-2', 'pane-3', 'vertical', 'split-2')
+    layout = splitLeaf(layout, 'pane-1', 'pane-4', 'vertical', 'split-3')
+
+    const geometry = computeLayoutGeometry(layout)
+    const rectOf = (id: string) => geometry.panes.find((p) => p.paneId === id)?.rect
+    expect(rectOf('pane-1')).toEqual({ x: 0, y: 0, w: 0.5, h: 0.5 })
+    expect(rectOf('pane-4')).toEqual({ x: 0, y: 0.5, w: 0.5, h: 0.5 })
+    expect(rectOf('pane-2')).toEqual({ x: 0.5, y: 0, w: 0.5, h: 0.5 })
+    expect(rectOf('pane-3')).toEqual({ x: 0.5, y: 0.5, w: 0.5, h: 0.5 })
+
+    expect(geometry.dividers).toEqual([
+      { id: 'split-1', direction: 'horizontal', ratio: 0.5, branchRect: { x: 0, y: 0, w: 1, h: 1 } },
+      { id: 'split-3', direction: 'vertical', ratio: 0.5, branchRect: { x: 0, y: 0, w: 0.5, h: 1 } },
+      { id: 'split-2', direction: 'vertical', ratio: 0.5, branchRect: { x: 0.5, y: 0, w: 0.5, h: 1 } },
+    ])
+
+    const overridden = computeLayoutGeometry(layout, new Map([['split-1', 0.99]]))
+    expect(overridden.panes.find((p) => p.paneId === 'pane-1')?.rect.w).toBeCloseTo(MAX_SPLIT_RATIO)
+    expect(overridden.panes.find((p) => p.paneId === 'pane-2')?.rect.w).toBeCloseTo(1 - MAX_SPLIT_RATIO)
   })
 })

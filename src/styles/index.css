@@ -60,6 +60,11 @@
     outline: 1.5px solid var(--color-accent);
     outline-offset: 1px;
   }
+
+  /* Keep pointer drags (split dividers, tabs) from getting trapped inside preview iframes. */
+  body.farledge-dragging iframe {
+    pointer-events: none !important;
+  }
 }
 
 /* Quiet scrollbars in the macOS native spirit */
