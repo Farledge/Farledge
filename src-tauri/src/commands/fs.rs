@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hasher;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Cursor, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -371,7 +371,7 @@ pub fn is_temp_file_name(name: &str) -> bool {
     name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
 }
 
-fn temp_path_beside(path: &Path) -> PathBuf {
+pub(crate) fn temp_path_beside(path: &Path) -> PathBuf {
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
     path.with_file_name(format!(
         "{TEMP_PREFIX}{}-{}{TEMP_SUFFIX}",
@@ -428,17 +428,23 @@ fn matches_owner(_temp: &Path, _original: &fs::Metadata) -> io::Result<bool> {
     Ok(true)
 }
 
-fn write_in_place(mut file: File, bytes: &[u8]) -> io::Result<()> {
+fn write_in_place(mut file: File, source: &mut (impl Read + Seek)) -> io::Result<()> {
+    // An abandoned attempt may have read some of it.
+    source.rewind()?;
     // Overwrite first and trim afterwards, so a full disk is less likely to
     // leave an empty file behind.
-    file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
+    let written = io::copy(source, &mut file)?;
+    file.set_len(written)?;
     file.sync_all()
 }
 
 /// Write a sibling temp file and rename it over `path`. Returns `false`, with
 /// `path` untouched, when the file can only be written in place.
-fn try_replace(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<bool> {
+fn try_replace(
+    path: &Path,
+    meta: &fs::Metadata,
+    source: &mut (impl Read + Seek),
+) -> io::Result<bool> {
     let temp = temp_path_beside(path);
     let result = (|| {
         // Copying first carries over permissions and platform metadata.
@@ -451,7 +457,7 @@ fn try_replace(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<boo
         if !matches_owner(&temp, meta)? {
             return Ok(false);
         }
-        write_in_place(OpenOptions::new().write(true).open(&temp)?, bytes)?;
+        write_in_place(OpenOptions::new().write(true).open(&temp)?, source)?;
         // Renaming fails on e.g. bind-mounted files or files locked on Windows.
         Ok(fs::rename(&temp, path).is_ok())
     })();
@@ -461,13 +467,18 @@ fn try_replace(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<boo
     result
 }
 
-fn replace_contents(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> io::Result<()> {
+/// Replace what a file contains, keeping its permissions, owner and links.
+pub(crate) fn replace_contents(
+    path: &Path,
+    meta: &fs::Metadata,
+    source: &mut (impl Read + Seek),
+) -> io::Result<()> {
     // Opening for write also rejects read-only files, which a rename would replace.
     let file = OpenOptions::new().write(true).open(path)?;
-    if !must_write_in_place(path, meta) && try_replace(path, meta, bytes)? {
+    if !must_write_in_place(path, meta) && try_replace(path, meta, source)? {
         return Ok(());
     }
-    write_in_place(file, bytes)
+    write_in_place(file, source)
 }
 
 /// Save text. With `expected_version`, a file that changed since that version is
@@ -509,7 +520,7 @@ pub fn write_text_file_impl(
         }
     }
 
-    replace_contents(&file_path, &meta, content.as_bytes())
+    replace_contents(&file_path, &meta, &mut Cursor::new(content.as_bytes()))
         .map_err(|err| format!("Cannot write file: {err}"))?;
     if saved.size > MAX_TEXT_BYTES {
         // Report the version later reads and saves will compute for this file.
@@ -764,14 +775,15 @@ pub fn validate_trash_target(root: &str, path: &str) -> Result<PathBuf, String> 
     Ok(resolved)
 }
 
-pub fn trash_entry_impl(root: &str, path: &str) -> Result<(), String> {
-    let target = validate_trash_target(root, path)?;
+/// Move to the system trash. `None` means this platform has no trash support
+/// yet, and nothing happened.
+pub(crate) fn move_to_trash(target: &Path) -> Option<Result<(), String>> {
     #[cfg(target_os = "macos")]
     {
         use objc2::rc::autoreleasepool;
         use objc2_foundation::{NSFileManager, NSString, NSURL};
 
-        autoreleasepool(|_pool| {
+        Some(autoreleasepool(|_pool| {
             let path_string = NSString::from_str(&target.to_string_lossy());
             let url = NSURL::fileURLWithPath(&path_string);
             let manager = NSFileManager::defaultManager();
@@ -783,13 +795,18 @@ pub fn trash_entry_impl(root: &str, path: &str) -> Result<(), String> {
                         error.localizedDescription().to_string()
                     )
                 })
-        })
+        }))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = target;
-        delete_entry_impl(root, path)
+        None
     }
+}
+
+pub fn trash_entry_impl(root: &str, path: &str) -> Result<(), String> {
+    let target = validate_trash_target(root, path)?;
+    move_to_trash(&target).unwrap_or_else(|| delete_entry_impl(root, path))
 }
 
 pub fn delete_entry_impl(root: &str, path: &str) -> Result<(), String> {

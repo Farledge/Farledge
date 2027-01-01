@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **step 1 of the plan (the store) is implemented** in `src-tauri/src/checkpoint/`. It is not connected to the app yet, and nothing can be restored into a project.
+Status: **steps 1 and 2 of the plan (store and restore) are implemented** in `src-tauri/src/checkpoint/`. They are not connected to the app yet.
 
 ## Why
 
@@ -125,7 +125,9 @@ The watcher's ignore list must not be reused. It contains names like `dist`, `ta
 
 ## Finding changes
 
-Compare the folder with the manifest using size, time and file ID, then confirm by content where both versions are available. The result is **added, edited, deleted or moved**. A move is reported only when the content matches; otherwise it is a delete and an add.
+Compare the folder with the manifest using size, time and file ID, then confirm by content where both versions are available. The result is **added, edited or deleted**, plus permission changes. A move shows up as a delete and an add; recognizing moves by content belongs to the "What changed" view.
+
+Anything inside a folder the checkpoint skipped or could not list is unknown, not "added". On filesystems that ignore case, a file renamed from `a.txt` to `A.txt` is still the same file, not an added one.
 
 For files without a saved version, we can still say they changed, but cannot show or restore the old contents.
 
@@ -133,20 +135,35 @@ For files without a saved version, we can still say they changed, but cannot sho
 
 The user can restore one file or everything in a checkpoint.
 
-1. **List what will happen**, including files that cannot be restored.
-2. **Check for later edits.** If a file changed since the list was shown, ask again. Open tabs with unsaved edits count as conflicts.
-3. **Save a checkpoint of the current state**, so the restore can be undone. If an affected file cannot be saved, stop and ask.
-4. **Write `restore.json`** with the planned steps.
-5. For each file, restore to a temporary file beside the target, **check its size and hash**, then swap it in.
+1. **List what will happen**, including files that cannot be restored and why.
+2. **Save a checkpoint of the current state**, so the restore can be undone.
+3. **Check every affected file.** If one changed since the list was made, or its current version could not be saved, nothing is restored. The user can choose to overwrite files that could not be saved.
+4. **Write `restore.json`** with the affected paths.
+5. For each file, copy the saved version to Farledge's own folder and **check its size and hash**. Look at the target once more, and skip it if it changed. Then swap the file in.
 6. Move files added since the checkpoint to the **system trash**. Never delete them permanently.
 7. Remove `restore.json` and report the result for every file.
 
-Swapping is atomic per file, not for the whole set. If Farledge stops halfway, the next start finds `restore.json` and offers to finish or undo.
+Rules for writing into the project:
 
-### Gaps in the current code
+- Never write through a folder that has become a link, because it could lead outside the project.
+- Never replace a folder with a file, or a file with a folder. Report it instead.
+- Replacing a file uses the same code as saving in the editor, which keeps owner, ACLs and hard links. Files with hard links or ACLs are overwritten in place, so those are not swapped atomically.
+- Restored files get a new modified time, so that other programs notice the change.
 
-- `try_replace` and `write_in_place` in `fs.rs` take the whole content in memory. Restore needs versions that stream from a file. The handling of hard links, ACLs and ownership should be shared, not copied.
-- `trash_entry_impl` uses the trash only on macOS. On Windows and Linux it deletes permanently. **Until real trash support exists there, restore must leave added files in place and say so.**
+Between the last look at a file and the swap there is a very short moment in which another program's change could still be replaced. It is not in the checkpoint either. Editors have the same gap.
+
+### After an interruption
+
+Swapping is atomic per file, not for the whole set. If Farledge stops halfway, `restore.json` is still there and the app can offer to **finish**, **undo** or **dismiss**. Finishing and undoing are ordinary restores of the affected paths, so they show a list and save the current state first. The checkpoints they need are never removed, and no other restore can start until this is settled.
+
+### Trash
+
+Only macOS has trash support in Farledge. On Windows and Linux, **added files are left in place and reported**. The common Rust package for this, `trash`, is marked as unmaintained, so supporting those systems needs its own decision.
+
+### For the UI
+
+- Open tabs with unsaved edits must count as conflicts. The backend cannot see them.
+- Show skipped, failed and left-in-place files after every restore, not only a success message.
 
 ## When nothing works
 
@@ -193,7 +210,7 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 ## Plan
 
 1. **Store** (done): the trait, `copy-v1`, manifests, create, cleanup.
-2. **Restore**: streaming replace, recovery, conflict checks, trash on Windows and Linux.
+2. **Restore** (done): streaming replace, recovery, conflict checks, trash on macOS.
 3. **Clone**: `clone-v1` on macOS, then Linux.
 4. **UI**: Save checkpoint, protection summary, What changed, Restore.
 5. **Compare**: before/after views for Markdown, tables and images.
@@ -210,5 +227,6 @@ Steps 1 and 2 come before any UI. `copy` comes before `clone` because every plat
 
 ## Open questions
 
-1. Creating a checkpoint cannot be cancelled and reports no progress yet. Both are needed before the UI.
-2. Cleanup runs after each new checkpoint. It must also run at startup, or checkpoints of projects that are no longer used never expire.
+1. How should added files be moved to the trash on Windows and Linux?
+2. Creating a checkpoint and restoring cannot be cancelled and report no progress yet. Both are needed before the UI.
+3. Cleanup runs after each new checkpoint. It must also run at startup, or checkpoints of projects that are no longer used never expire.

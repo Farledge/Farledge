@@ -51,6 +51,15 @@ pub enum CheckpointError {
     Busy,
     /// No such checkpoint.
     NotFound,
+    /// An interrupted restore must be finished, undone or dismissed first.
+    RestorePending,
+    /// These changed after the restore was planned. Nothing was restored.
+    ChangedSincePlan(Vec<RelPath>),
+    /// The current versions of these could not be saved, so restoring over
+    /// them could not be undone. Nothing was restored.
+    CannotUndo(Vec<RelPath>),
+    /// Nothing was restored.
+    NoSpace,
     /// A manifest or saved version is unusable.
     Damaged(String),
     Io(io::Error),
@@ -64,6 +73,14 @@ impl fmt::Display for CheckpointError {
                 "Checkpoints for this project are in use by another window"
             ),
             Self::NotFound => write!(f, "Checkpoint not found"),
+            Self::RestorePending => write!(f, "An earlier restore was interrupted"),
+            Self::ChangedSincePlan(paths) => {
+                write!(f, "{} item(s) changed in the meantime", paths.len())
+            }
+            Self::CannotUndo(paths) => {
+                write!(f, "{} item(s) could not be saved first", paths.len())
+            }
+            Self::NoSpace => write!(f, "Not enough free disk space"),
             Self::Damaged(what) => write!(f, "Checkpoint data is damaged: {what}"),
             Self::Io(err) => write!(f, "Checkpoint failed: {err}"),
         }
@@ -78,7 +95,7 @@ impl From<io::Error> for CheckpointError {
     }
 }
 
-type Result<T> = std::result::Result<T, CheckpointError>;
+pub(super) type Result<T> = std::result::Result<T, CheckpointError>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -115,14 +132,21 @@ impl BlobSet {
 
 /// The checkpoints of one project.
 pub struct CheckpointService {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     /// Shared by all projects.
-    data_dir: PathBuf,
-    dir: PathBuf,
+    pub(super) data_dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// In order of preference.
     stores: Vec<Box<dyn SnapshotStore>>,
     limits: Limits,
+    pub(super) trash: Box<TrashFn>,
+    /// Makes a restore stop as if the app had crashed after this many steps.
+    #[cfg(test)]
+    pub(super) crash_after: Option<usize>,
 }
+
+/// Returns `None` when there is no trash.
+pub(super) type TrashFn = dyn Fn(&Path) -> Option<std::result::Result<(), String>> + Send + Sync;
 
 enum SaveOutcome {
     Done(Stamp, Protection),
@@ -160,6 +184,9 @@ impl CheckpointService {
             dir,
             stores: vec![Box::new(copies)],
             limits,
+            trash: Box::new(crate::commands::fs::move_to_trash),
+            #[cfg(test)]
+            crash_after: None,
         })
     }
 
@@ -167,6 +194,11 @@ impl CheckpointService {
     /// removed to make room.
     pub fn create(&self, keep: &[String]) -> Result<Manifest> {
         let _lock = self.lock()?;
+        self.create_locked(keep)
+    }
+
+    pub(super) fn create_locked(&self, keep: &[String]) -> Result<Manifest> {
+        let keep = &self.with_pending(keep)?[..];
         let (existing, unreadable) = self.load_all()?;
         let mut draft = Draft {
             all: self.blobs_of(&existing, BlobSet::default()),
@@ -335,12 +367,15 @@ impl CheckpointService {
     /// Remove expired checkpoints and saved versions nothing refers to.
     pub fn cleanup(&self, keep: &[String]) -> Result<CleanupReport> {
         let _lock = self.lock()?;
-        self.remove_expired(keep)
+        self.remove_expired(&self.with_pending(keep)?)
     }
 
     /// Remove every checkpoint of this project, including unreadable ones.
     pub fn clear(&self) -> Result<()> {
         let _lock = self.lock()?;
+        if self.journal_exists() {
+            return Err(CheckpointError::RestorePending);
+        }
         for id in self.manifest_ids()? {
             fs::remove_file(self.manifest_path(&id)?)?;
         }
@@ -351,7 +386,7 @@ impl CheckpointService {
         Ok(())
     }
 
-    fn lock(&self) -> Result<ProjectLock> {
+    pub(super) fn lock(&self) -> Result<ProjectLock> {
         platform::try_lock(&self.dir.join("lock"))?.ok_or(CheckpointError::Busy)
     }
 
@@ -577,7 +612,7 @@ impl CheckpointService {
     }
 
     /// Oldest first.
-    fn manifest_ids(&self) -> Result<Vec<String>> {
+    pub(super) fn manifest_ids(&self) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for item in fs::read_dir(self.dir.join("manifests"))? {
             let name = item?.file_name();
@@ -617,21 +652,27 @@ impl CheckpointService {
     }
 
     fn write_manifest(&self, manifest: &Manifest) -> Result<()> {
-        let dir = self.dir.join("manifests");
-        let temp = dir.join("writing.tmp");
         let bytes = serde_json::to_vec(manifest).map_err(io::Error::from)?;
-        match fs::remove_file(&temp) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
-        }
-        let mut file = platform::create_private_file(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, self.manifest_path(&manifest.id)?)?;
-        platform::sync_dir(&dir)?;
+        write_atomic(&self.manifest_path(&manifest.id)?, &bytes)?;
         Ok(())
     }
+}
+
+/// Write a file so that it exists completely or not at all, even after a power
+/// cut. Only one may be written per folder at a time.
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(path);
+    let temp = dir.join("writing.tmp");
+    match fs::remove_file(&temp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = platform::create_private_file(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, path)?;
+    platform::sync_dir(dir)
 }
 
 fn changed_just_now(stamp: &Stamp) -> bool {

@@ -68,7 +68,7 @@ fn skip_directory(dir: &Path, name: &OsStr) -> Option<SkipReason> {
     }
 }
 
-fn unix_mode(meta: &fs::Metadata) -> Option<u32> {
+pub(super) fn unix_mode(meta: &fs::Metadata) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -77,6 +77,21 @@ fn unix_mode(meta: &fs::Metadata) -> Option<u32> {
     #[cfg(not(unix))]
     {
         let _ = meta;
+        None
+    }
+}
+
+/// Identifies a file or folder whatever name it is reached by. Unix only.
+pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
         None
     }
 }
