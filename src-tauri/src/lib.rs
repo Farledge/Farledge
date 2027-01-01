@@ -1,3 +1,4 @@
+pub mod checkpoint;
 mod commands;
 pub mod ipc_control;
 

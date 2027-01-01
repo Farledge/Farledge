@@ -1,0 +1,652 @@
+//! Creates, lists and cleans up checkpoints. All safety rules live here, so
+//! that no storage method can get them wrong.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::manifest::{
+    path_bytes, Entry, EntryKind, Manifest, NotProtected, Protection, RelPath, SavedFile, Stamp,
+    MANIFEST_VERSION,
+};
+use super::platform::{self, ProjectLock};
+use super::scan::{self, Found, FoundKind};
+use super::store::{hash_file, CopyStore, SaveError, SnapshotStore};
+
+const MB: u64 = 1024 * 1024;
+const GB: u64 = 1024 * MB;
+const SAVE_ATTEMPTS: u32 = 3;
+/// Longer than the timestamp step of common local filesystems. Two writes
+/// closer together than one step can leave identical timestamps.
+const SETTLE_TIME: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Largest file saved as a full copy.
+    pub max_file: u64,
+    /// Full copies kept per project, across all its checkpoints.
+    pub max_project: u64,
+    /// Free space never used: this much, or a tenth of the disk if smaller.
+    pub reserve: u64,
+    pub max_age: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file: 50 * MB,
+            max_project: 5 * GB,
+            reserve: 10 * GB,
+            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CheckpointError {
+    /// Another window or app instance is changing this project's checkpoints.
+    Busy,
+    /// No such checkpoint.
+    NotFound,
+    /// A manifest or saved version is unusable.
+    Damaged(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => write!(
+                f,
+                "Checkpoints for this project are in use by another window"
+            ),
+            Self::NotFound => write!(f, "Checkpoint not found"),
+            Self::Damaged(what) => write!(f, "Checkpoint data is damaged: {what}"),
+            Self::Io(err) => write!(f, "Checkpoint failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CheckpointError {}
+
+impl From<io::Error> for CheckpointError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+type Result<T> = std::result::Result<T, CheckpointError>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub removed: Vec<String>,
+    /// Manifests that cannot be read. While there are any, no saved version is
+    /// deleted, because they may still refer to it.
+    pub unreadable: Vec<String>,
+}
+
+/// Saved versions in use, with the space taken by full copies.
+#[derive(Clone, Default)]
+struct BlobSet {
+    /// (method, blob)
+    blobs: HashSet<(String, String)>,
+    by_hash: HashMap<String, SavedFile>,
+    full_copy_size: u64,
+}
+
+impl BlobSet {
+    fn add(&mut self, saved: &SavedFile, size: u64, is_full_copy: bool) {
+        let is_new = self
+            .blobs
+            .insert((saved.method.clone(), saved.blob.clone()));
+        if is_new && is_full_copy {
+            self.full_copy_size += size;
+        }
+        if let Some(hash) = &saved.hash {
+            if is_new {
+                self.by_hash.insert(hash.clone(), saved.clone());
+            }
+        }
+    }
+}
+
+/// The checkpoints of one project.
+pub struct CheckpointService {
+    root: PathBuf,
+    /// Shared by all projects.
+    data_dir: PathBuf,
+    dir: PathBuf,
+    /// In order of preference.
+    stores: Vec<Box<dyn SnapshotStore>>,
+    limits: Limits,
+}
+
+enum SaveOutcome {
+    Done(Stamp, Protection),
+    /// Deleted since the scan.
+    Vanished,
+}
+
+/// Progress of a checkpoint that has no manifest yet.
+struct Draft<'a> {
+    existing: Vec<Manifest>,
+    keep: &'a [String],
+    /// Used by this checkpoint so far.
+    own: BlobSet,
+    /// Used by this checkpoint and all existing ones.
+    all: BlobSet,
+    /// False while unreadable manifests may refer to unknown blobs.
+    may_sweep: bool,
+}
+
+impl CheckpointService {
+    /// `app_data_dir` is Farledge's own data folder.
+    pub fn open(app_data_dir: &Path, root: &Path, limits: Limits) -> Result<Self> {
+        let root = root.canonicalize()?;
+        platform::create_private_dir(&app_data_dir.join("checkpoints"))?;
+        let data_dir = app_data_dir.join("checkpoints").canonicalize()?;
+        let id = blake3::hash(&path_bytes(&root)).to_hex();
+        let dir = data_dir.join(&id[..32]);
+        platform::create_private_dir(&dir)?;
+        platform::create_private_dir(&dir.join("manifests"))?;
+        platform::create_private_dir(&dir.join("blobs"))?;
+        let copies = CopyStore::new(dir.join("blobs").join(CopyStore::ID))?;
+        Ok(Self {
+            root,
+            data_dir,
+            dir,
+            stores: vec![Box::new(copies)],
+            limits,
+        })
+    }
+
+    /// Save the project's current state. Checkpoints named in `keep` are never
+    /// removed to make room.
+    pub fn create(&self, keep: &[String]) -> Result<Manifest> {
+        let _lock = self.lock()?;
+        let (existing, unreadable) = self.load_all()?;
+        let mut draft = Draft {
+            all: self.blobs_of(&existing, BlobSet::default()),
+            own: BlobSet::default(),
+            existing,
+            keep,
+            may_sweep: unreadable.is_empty(),
+        };
+        // Clears what an interrupted checkpoint left behind.
+        self.sweep(&draft)?;
+
+        let started_ns = now_ns();
+        let id = self.next_id(started_ns)?;
+        let scan = scan::scan(&self.root, &self.data_dir)?;
+
+        let mut entries = Vec::with_capacity(scan.found.len());
+        let mut to_save = Vec::new();
+        {
+            let previous = draft.existing.last();
+            let known: HashMap<&RelPath, (&Stamp, &SavedFile)> = previous
+                .iter()
+                .flat_map(|manifest| manifest.saved_files())
+                .map(|(entry, stamp, saved)| (&entry.path, (stamp, saved)))
+                .collect();
+            for found in scan.found {
+                let Found {
+                    path,
+                    kind,
+                    mode,
+                    readonly,
+                } = found;
+                let path = RelPath(path);
+                let kind = match kind {
+                    FoundKind::File {
+                        stamp,
+                        blocked: Some(reason),
+                    } => EntryKind::File {
+                        stamp,
+                        protection: Protection::NotProtected(reason),
+                    },
+                    FoundKind::File { stamp, .. } => {
+                        let reusable = known.get(&path).filter(|(old, saved)| {
+                            **old == stamp
+                                && previous.is_some_and(|manifest| !manifest.may_be_stale(&stamp))
+                                && self
+                                    .store(&saved.method)
+                                    .is_some_and(|store| store.contains(&saved.blob, stamp.size))
+                        });
+                        match reusable {
+                            Some((_, saved)) => {
+                                let saved = (*saved).clone();
+                                self.record(&mut draft.own, &saved, stamp.size);
+                                EntryKind::File {
+                                    stamp,
+                                    protection: Protection::Saved(saved),
+                                }
+                            }
+                            None => {
+                                to_save.push((stamp, path, mode, readonly));
+                                continue;
+                            }
+                        }
+                    }
+                    FoundKind::Directory { unlisted } => EntryKind::Directory { unlisted },
+                    FoundKind::Symlink { target } => EntryKind::Symlink {
+                        target: RelPath(target),
+                    },
+                    FoundKind::Other(reason) => EntryKind::Other { reason },
+                };
+                entries.push(Entry {
+                    path,
+                    kind,
+                    mode,
+                    readonly,
+                });
+            }
+        }
+
+        // Smallest first, so that limits leave as few files out as possible.
+        to_save.sort_by(|a, b| (a.0.size, &a.1).cmp(&(b.0.size, &b.1)));
+        for (stamp, path, mode, readonly) in to_save {
+            match self.save_file(&self.root.join(&path.0), stamp, &mut draft)? {
+                SaveOutcome::Done(stamp, protection) => entries.push(Entry {
+                    path,
+                    kind: EntryKind::File { stamp, protection },
+                    mode,
+                    readonly,
+                }),
+                SaveOutcome::Vanished => {}
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            id,
+            root: RelPath(self.root.clone()),
+            started_ns,
+            entries,
+            skipped: scan.skipped,
+        };
+        platform::sync_blobs(&self.dir.join("blobs"))?;
+        self.write_manifest(&manifest)?;
+
+        // The checkpoint exists now. Failing to remove old ones must not hide
+        // that; the next cleanup tries again.
+        let mut keep = keep.to_vec();
+        keep.push(manifest.id.clone());
+        let _ = self.remove_expired(&keep);
+        Ok(manifest)
+    }
+
+    /// Readable checkpoints, oldest first, and the IDs of unreadable ones.
+    pub fn list(&self) -> Result<(Vec<Manifest>, Vec<String>)> {
+        self.load_all()
+    }
+
+    pub fn load(&self, id: &str) -> Result<Manifest> {
+        let bytes = match fs::read(self.manifest_path(id)?) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(CheckpointError::NotFound)
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let manifest: Manifest = serde_json::from_slice(&bytes)
+            .map_err(|err| CheckpointError::Damaged(err.to_string()))?;
+        if manifest.version != MANIFEST_VERSION {
+            return Err(CheckpointError::Damaged(format!(
+                "unknown version {}",
+                manifest.version
+            )));
+        }
+        if manifest.id != id
+            || !manifest
+                .entries
+                .iter()
+                .all(|entry| entry.path.is_contained())
+        {
+            return Err(CheckpointError::Damaged("unexpected contents".into()));
+        }
+        Ok(manifest)
+    }
+
+    /// Write a saved version to the new file `temp` and verify it. `temp` is
+    /// removed again when the saved version turns out to be damaged.
+    pub fn extract(&self, stamp: &Stamp, saved: &SavedFile, temp: &Path) -> Result<()> {
+        let store = self
+            .store(&saved.method)
+            .ok_or_else(|| CheckpointError::Damaged(format!("unknown method {}", saved.method)))?;
+        store.restore_to(&saved.blob, temp)?;
+        let verified = fs::File::open(temp).and_then(|mut file| hash_file(&mut file));
+        let error = match verified {
+            Ok((size, hash))
+                if size == stamp.size && saved.hash.as_ref().map_or(true, |want| *want == hash) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => CheckpointError::Damaged("saved version does not match".into()),
+            Err(err) => err.into(),
+        };
+        let _ = fs::remove_file(temp);
+        Err(error)
+    }
+
+    /// Remove expired checkpoints and saved versions nothing refers to.
+    pub fn cleanup(&self, keep: &[String]) -> Result<CleanupReport> {
+        let _lock = self.lock()?;
+        self.remove_expired(keep)
+    }
+
+    /// Remove every checkpoint of this project, including unreadable ones.
+    pub fn clear(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        for id in self.manifest_ids()? {
+            fs::remove_file(self.manifest_path(&id)?)?;
+        }
+        platform::sync_dir(&self.dir.join("manifests"))?;
+        for store in &self.stores {
+            store.sweep(&HashSet::new())?;
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<ProjectLock> {
+        platform::try_lock(&self.dir.join("lock"))?.ok_or(CheckpointError::Busy)
+    }
+
+    fn store(&self, id: &str) -> Option<&dyn SnapshotStore> {
+        self.stores
+            .iter()
+            .map(|store| store.as_ref())
+            .find(|store| store.id() == id)
+    }
+
+    /// Errors are returned only when the checkpoint as a whole cannot continue;
+    /// a problem with this file is recorded as "not protected".
+    fn save_file(&self, path: &Path, scanned: Stamp, draft: &mut Draft) -> Result<SaveOutcome> {
+        let not_protected =
+            |stamp, reason| Ok(SaveOutcome::Done(stamp, Protection::NotProtected(reason)));
+        let mut stamp = scanned;
+        for _ in 0..SAVE_ATTEMPTS {
+            let on_disk = fs::symlink_metadata(path).and_then(|meta| {
+                let stamp = Stamp::of(&meta)?;
+                Ok((meta.is_file(), stamp))
+            });
+            match on_disk {
+                Ok((true, now)) => stamp = now,
+                Ok((false, _)) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(SaveOutcome::Vanished)
+                }
+                Err(_) => return not_protected(stamp, NotProtected::Unreadable),
+            }
+            let source = match platform::open_source(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return not_protected(stamp, NotProtected::Unreadable),
+            };
+            let is_unchanged = |meta: io::Result<fs::Metadata>| {
+                meta.is_ok_and(|meta| {
+                    meta.is_file() && Stamp::of(&meta).is_ok_and(|now| now == stamp)
+                })
+            };
+            // Without this, a write during the save could go unnoticed.
+            if changed_just_now(&stamp) {
+                std::thread::sleep(SETTLE_TIME);
+            }
+            // The path may have been replaced before it was opened.
+            if !is_unchanged(source.metadata()) {
+                continue;
+            }
+
+            let mut saved = None;
+            let mut reason = NotProtected::Unreadable;
+            for store in &self.stores {
+                // Over the limit, check first whether these contents are saved
+                // already, so that they do not push out old checkpoints.
+                let over_limit = store.is_full_copy()
+                    && stamp.size <= self.limits.max_file
+                    && draft.all.full_copy_size + stamp.size > self.limits.max_project;
+                if over_limit {
+                    if let Some(existing) = self.find_saved(&source, stamp.size, &draft.all) {
+                        saved = Some(existing);
+                        break;
+                    }
+                }
+                if let Some(limit) = self.make_room(store.as_ref(), stamp.size, draft)? {
+                    reason = limit;
+                    continue;
+                }
+                match store.save(&source, stamp.size) {
+                    Ok(done) => {
+                        saved = Some(SavedFile {
+                            method: store.id().to_string(),
+                            blob: done.blob,
+                            hash: done.hash,
+                        });
+                        break;
+                    }
+                    Err(SaveError::Unsupported) => {}
+                    Err(SaveError::Changed) => {
+                        reason = NotProtected::KeptChanging;
+                        break;
+                    }
+                    Err(SaveError::Source(_)) => {
+                        reason = NotProtected::Unreadable;
+                        break;
+                    }
+                    Err(SaveError::Store(err)) if platform::is_out_of_space(&err) => {
+                        reason = NotProtected::NoSpace;
+                    }
+                    Err(SaveError::Store(err)) => return Err(err.into()),
+                }
+            }
+            let Some(saved) = saved else {
+                if reason == NotProtected::KeptChanging {
+                    continue;
+                }
+                return not_protected(stamp, reason);
+            };
+
+            // If it changed, the blob is left unused and the next sweep removes it.
+            if is_unchanged(source.metadata()) && is_unchanged(fs::symlink_metadata(path)) {
+                self.record(&mut draft.own, &saved, stamp.size);
+                self.record(&mut draft.all, &saved, stamp.size);
+                return Ok(SaveOutcome::Done(stamp, Protection::Saved(saved)));
+            }
+        }
+        not_protected(stamp, NotProtected::KeptChanging)
+    }
+
+    fn find_saved(&self, source: &fs::File, size: u64, known: &BlobSet) -> Option<SavedFile> {
+        let (read, hash) = hash_file(&mut source.take(size.saturating_add(1))).ok()?;
+        let saved = known.by_hash.get(&hash).filter(|_| read == size)?;
+        self.store(&saved.method)?
+            .contains(&saved.blob, size)
+            .then(|| saved.clone())
+    }
+
+    /// Check the limits for one more file, removing the oldest checkpoints if
+    /// the project limit requires it. Returns why the file does not fit.
+    fn make_room(
+        &self,
+        store: &dyn SnapshotStore,
+        size: u64,
+        draft: &mut Draft,
+    ) -> Result<Option<NotProtected>> {
+        let needed = if store.is_full_copy() { size } else { 0 };
+        if store.is_full_copy() {
+            if size > self.limits.max_file {
+                return Ok(Some(NotProtected::TooLarge));
+            }
+            // Removing old checkpoints only helps if this one fits by itself.
+            if draft.own.full_copy_size + size > self.limits.max_project {
+                return Ok(Some(NotProtected::ProjectLimit));
+            }
+            while draft.all.full_copy_size + size > self.limits.max_project {
+                let oldest = draft
+                    .existing
+                    .iter()
+                    .position(|manifest| !draft.keep.contains(&manifest.id));
+                let Some(oldest) = oldest.filter(|_| draft.may_sweep) else {
+                    return Ok(Some(NotProtected::ProjectLimit));
+                };
+                fs::remove_file(self.manifest_path(&draft.existing[oldest].id)?)?;
+                draft.existing.remove(oldest);
+                draft.all = self.blobs_of(&draft.existing, draft.own.clone());
+                self.sweep(draft)?;
+            }
+        }
+        let space = platform::disk_space(&self.dir)?;
+        let reserve = self.limits.reserve.min(space.total / 10);
+        if space.available < needed.saturating_add(reserve) {
+            return Ok(Some(NotProtected::NoSpace));
+        }
+        Ok(None)
+    }
+
+    fn record(&self, blobs: &mut BlobSet, saved: &SavedFile, size: u64) {
+        let is_full_copy = self
+            .store(&saved.method)
+            .is_some_and(|store| store.is_full_copy());
+        blobs.add(saved, size, is_full_copy);
+    }
+
+    /// `blobs` plus everything the manifests refer to.
+    fn blobs_of(&self, manifests: &[Manifest], mut blobs: BlobSet) -> BlobSet {
+        for manifest in manifests {
+            for (_, stamp, saved) in manifest.saved_files() {
+                self.record(&mut blobs, saved, stamp.size);
+            }
+        }
+        blobs
+    }
+
+    fn sweep(&self, draft: &Draft) -> Result<()> {
+        if !draft.may_sweep {
+            return Ok(());
+        }
+        self.sweep_except(&draft.all)
+    }
+
+    fn sweep_except(&self, used: &BlobSet) -> Result<()> {
+        for store in &self.stores {
+            let keep: HashSet<String> = used
+                .blobs
+                .iter()
+                .filter(|(method, _)| method == store.id())
+                .map(|(_, blob)| blob.clone())
+                .collect();
+            store.sweep(&keep)?;
+        }
+        Ok(())
+    }
+
+    fn remove_expired(&self, keep: &[String]) -> Result<CleanupReport> {
+        let (mut manifests, unreadable) = self.load_all()?;
+        let max_age = i64::try_from(self.limits.max_age.as_nanos()).unwrap_or(i64::MAX);
+        let oldest_allowed = now_ns().saturating_sub(max_age);
+        let mut removed = Vec::new();
+        for manifest in &manifests {
+            if manifest.started_ns < oldest_allowed && !keep.contains(&manifest.id) {
+                // Manifests go first: a blob without one is only wasted space.
+                fs::remove_file(self.manifest_path(&manifest.id)?)?;
+                removed.push(manifest.id.clone());
+            }
+        }
+        if !removed.is_empty() {
+            platform::sync_dir(&self.dir.join("manifests"))?;
+        }
+        if unreadable.is_empty() {
+            manifests.retain(|manifest| !removed.contains(&manifest.id));
+            self.sweep_except(&self.blobs_of(&manifests, BlobSet::default()))?;
+        }
+        Ok(CleanupReport {
+            removed,
+            unreadable,
+        })
+    }
+
+    fn manifest_path(&self, id: &str) -> Result<PathBuf> {
+        // IDs can come from the UI, so never trust them as paths.
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+            return Err(CheckpointError::NotFound);
+        }
+        Ok(self.dir.join("manifests").join(format!("{id}.json")))
+    }
+
+    /// Oldest first.
+    fn manifest_ids(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for item in fs::read_dir(self.dir.join("manifests"))? {
+            let name = item?.file_name();
+            if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) {
+                if self.manifest_path(id).is_ok() {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The number keeps the order right even if the clock is set back, and the
+    /// time keeps the ID of a removed checkpoint from being used again.
+    fn next_id(&self, started_ns: i64) -> Result<String> {
+        let last = self
+            .manifest_ids()?
+            .last()
+            .and_then(|id| id.split('-').next()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(format!("{:010}-{}", last + 1, started_ns / 1_000_000))
+    }
+
+    fn load_all(&self) -> Result<(Vec<Manifest>, Vec<String>)> {
+        let mut manifests = Vec::new();
+        let mut unreadable = Vec::new();
+        for id in self.manifest_ids()? {
+            match self.load(&id) {
+                Ok(manifest) => manifests.push(manifest),
+                // Removed by another window while listing.
+                Err(CheckpointError::NotFound) => {}
+                Err(_) => unreadable.push(id),
+            }
+        }
+        Ok((manifests, unreadable))
+    }
+
+    fn write_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let dir = self.dir.join("manifests");
+        let temp = dir.join("writing.tmp");
+        let bytes = serde_json::to_vec(manifest).map_err(io::Error::from)?;
+        match fs::remove_file(&temp) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        let mut file = platform::create_private_file(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, self.manifest_path(&manifest.id)?)?;
+        platform::sync_dir(&dir)?;
+        Ok(())
+    }
+}
+
+fn changed_just_now(stamp: &Stamp) -> bool {
+    let age = now_ns().saturating_sub(stamp.changed_ns.unwrap_or(stamp.modified_ns));
+    (0..SETTLE_TIME.as_nanos() as i64).contains(&age)
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from(now.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
