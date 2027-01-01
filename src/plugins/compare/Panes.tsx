@@ -48,10 +48,19 @@ export function Pane({
   )
 }
 
-export function VersionNote({ version, side }: { version: FileVersion; side: Side }) {
+export function VersionNote({
+  version,
+  side,
+  action,
+}: {
+  version: FileVersion
+  side: Side
+  action?: ReactNode
+}) {
   return (
-    <div className="flex h-full items-center justify-center p-8 text-center text-[12.5px] leading-relaxed text-muted">
+    <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center text-[12.5px] leading-relaxed text-muted">
       {describeVersion(version, side)}
+      {action}
     </div>
   )
 }

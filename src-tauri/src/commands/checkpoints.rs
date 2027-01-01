@@ -15,6 +15,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
 
 use super::fs::{
     canonical_root, mime_for_extension, resolve_existing, MAX_BINARY_BYTES, MAX_TEXT_BYTES,
@@ -811,6 +812,32 @@ pub async fn checkpoint_compare(
     path: String,
 ) -> Reply<Comparison> {
     blocking(move || Ok(compare(&open(&app, &root)?, &id, &path)?)).await
+}
+
+/// Open a saved version with its default app. `label` tells it apart from the
+/// current file.
+#[tauri::command]
+pub async fn checkpoint_open_version(
+    app: AppHandle,
+    root: String,
+    id: String,
+    path: String,
+    label: String,
+) -> Reply<()> {
+    blocking(move || {
+        let service = open(&app, &root)?;
+        let manifest = service.load(&id)?;
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| shown(&entry.path) == path)
+            .ok_or(CheckpointError::NotFound)?;
+        let copy = service.copy_for_opening(&id, entry, &label)?;
+        app.opener()
+            .open_path(copy.to_string_lossy(), None::<&str>)
+            .map_err(|err| Failure::new("io", format!("Cannot open file: {err}")))
+    })
+    .await
 }
 
 /// Leave the project as an interrupted restore left it.

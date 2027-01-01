@@ -781,6 +781,60 @@ fn settings_are_kept_and_never_shorten_the_time_by_accident() {
     assert!(broken.limits().max_project > 0);
 }
 
+#[test]
+fn makes_read_only_copies_for_other_apps() {
+    let setup = Setup::new();
+    setup.write("docs/Report.docx", "before");
+    let service = setup.service(limits());
+    let manifest = service.create(&[]).unwrap();
+    setup.write("docs/Report.docx", "after");
+    let (entry, _, _) = manifest.saved_files().next().unwrap();
+    let copy = |label: &str| {
+        service
+            .copy_for_opening(&manifest.id, entry, label)
+            .unwrap()
+    };
+
+    let path = copy("2027-01-01 14.30");
+    assert_eq!(path.file_name().unwrap(), "Report (2027-01-01 14.30).docx");
+    assert!(!path.starts_with(setup.project.path()));
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(copy("2027-01-01 14.30"), path);
+    assert_eq!(copy("../../x").parent(), path.parent());
+
+    // A copy that was changed after all is not taken for the saved version.
+    remove_copy(&path).unwrap();
+    fs::write(&path, "edited").unwrap();
+    assert_eq!(fs::read(copy("2027-01-01 14.30")).unwrap(), b"before");
+
+    // It may still be in use at first.
+    service.cleanup(&[]).unwrap();
+    assert!(path.exists());
+    service.remove_opened(Duration::ZERO);
+    assert!(!path.exists());
+    let path = copy("x");
+    service.clear().unwrap();
+    assert!(!path.exists());
+
+    let folder = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path.0 == Path::new("docs"))
+        .unwrap();
+    assert!(service.copy_for_opening(&manifest.id, folder, "x").is_err());
+}
+
+#[test]
+fn labels_names_of_any_kind() {
+    let name = |path: &str| name_with_label(Path::new(path), "x");
+    assert_eq!(name("a/Makefile"), "Makefile (x)");
+    assert_eq!(name(".env"), ".env (x)");
+    assert_eq!(name("a.tar.gz"), "a.tar (x).gz");
+    let long = name(&format!("{}.pdf", "文".repeat(84)));
+    assert!(long.len() < 200 && long.ends_with("(x).pdf"));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

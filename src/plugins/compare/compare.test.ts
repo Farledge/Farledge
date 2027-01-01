@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { Comparison, FileVersion } from '../../core/ipc/checkpoints'
 import { markChanges } from './markChanges'
 import { compareTables } from './tableChanges'
-import { compareViews, describeVersion, onlyLineEndingsDiffer } from './versions'
+import {
+  compareViews,
+  describeVersion,
+  isOpenable,
+  onlyLineEndingsDiffer,
+  versionLabel,
+} from './versions'
 
 const text = (content: string): FileVersion => ({ type: 'text', size: content.length, content })
 const compared = (before: FileVersion, after: FileVersion): Comparison => ({
@@ -113,6 +119,14 @@ describe('compareViews', () => {
     expect(compareViews(compared(unsaved, text('b')), 'md')).toEqual([])
     expect(compareViews(compared({ type: 'binary', size: 1 }, text('b')), 'txt')).toEqual([])
     expect(describeVersion(unsaved, 'before')).toContain('size limit')
+  })
+
+  it('knows what another app can open', () => {
+    expect(isOpenable({ type: 'binary', size: 1 })).toBe(true)
+    expect(isOpenable({ type: 'tooLarge', size: 1 })).toBe(true)
+    expect(isOpenable({ type: 'missing' })).toBe(false)
+    expect(isOpenable({ type: 'notSaved', reason: 'tooLarge' })).toBe(false)
+    expect(versionLabel(new Date(2027, 0, 31, 9, 5).getTime())).toBe('2027-01-31 09.05')
   })
 
   it('notices when only line endings differ', () => {

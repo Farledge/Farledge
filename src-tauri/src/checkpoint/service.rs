@@ -22,6 +22,12 @@ const MB: u64 = 1024 * 1024;
 const GB: u64 = 1024 * MB;
 const PROJECT_ID_LEN: usize = 32;
 const SAVE_ATTEMPTS: u32 = 3;
+/// Copies made for other apps to open.
+const OPENED_DIR: &str = "opened";
+/// Long enough that nobody is still reading the copy.
+const OPENED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Common filesystems allow 255 bytes; apps add lock files with longer names.
+const MAX_STEM_LEN: usize = 150;
 /// Longer than the timestamp step of common local filesystems. Two writes
 /// closer together than one step can leave identical timestamps.
 const SETTLE_TIME: Duration = Duration::from_millis(20);
@@ -435,6 +441,67 @@ impl CheckpointService {
         Err(error)
     }
 
+    /// Make a read-only copy of a saved version for another app to open. `label`
+    /// becomes part of its name, because some apps cannot open two files with
+    /// the same name, and to tell it apart from the current file.
+    pub fn copy_for_opening(&self, id: &str, entry: &Entry, label: &str) -> Result<PathBuf> {
+        let EntryKind::File {
+            stamp,
+            protection: Protection::Saved(saved),
+        } = &entry.kind
+        else {
+            return Err(CheckpointError::NotFound);
+        };
+        let key = blake3::hash(&path_bytes(&entry.path.0)).to_hex();
+        let dir = self
+            .dir
+            .join(OPENED_DIR)
+            .join(format!("{id}-{}", &key[..16]));
+        platform::create_private_dir(&self.dir.join(OPENED_DIR))?;
+        platform::create_private_dir(&dir)?;
+        let path = dir.join(name_with_label(&entry.path.0, label));
+
+        // It may still be open, and some systems do not let it be replaced then.
+        let is_ready = fs::File::open(&path)
+            .and_then(|mut file| hash_file(&mut file))
+            .is_ok_and(|(size, hash)| size == stamp.size && saved.hash.as_ref() == Some(&hash));
+        if is_ready {
+            return Ok(path);
+        }
+        match remove_copy(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        if let Err(err) = self.extract(stamp, saved, &path) {
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        // Edits would be lost with the copy, so let apps point that out.
+        let mut permissions = fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions)?;
+        Ok(path)
+    }
+
+    /// Problems are ignored: a copy that is still open is removed next time.
+    fn remove_opened(&self, min_age: Duration) {
+        let items = fs::read_dir(self.dir.join(OPENED_DIR));
+        for item in items.into_iter().flatten().flatten() {
+            let is_old = item
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= min_age));
+            if !is_old {
+                continue;
+            }
+            let files = fs::read_dir(item.path());
+            for file in files.into_iter().flatten().flatten() {
+                let _ = remove_copy(&file.path());
+            }
+            let _ = fs::remove_dir(item.path());
+        }
+    }
+
     /// Load a saved version into memory and verify it. Meant for small files.
     pub fn read(&self, stamp: &Stamp, saved: &SavedFile) -> Result<Vec<u8>> {
         let store = self
@@ -457,6 +524,7 @@ impl CheckpointService {
     /// Remove expired checkpoints and saved versions nothing refers to.
     pub fn cleanup(&self, keep: &[String]) -> Result<CleanupReport> {
         let _lock = self.lock()?;
+        self.remove_opened(OPENED_MAX_AGE);
         let keep = self.with_pending(keep)?;
         let (manifests, unreadable) = self.load_all()?;
         self.remove_expired(manifests, unreadable, &keep)
@@ -475,6 +543,7 @@ impl CheckpointService {
         for store in &self.stores {
             store.sweep(&HashSet::new())?;
         }
+        self.remove_opened(Duration::ZERO);
         Ok(())
     }
 
@@ -801,6 +870,38 @@ impl CheckpointService {
         write_atomic(&self.manifest_path(&manifest.id)?, &bytes)?;
         Ok(())
     }
+}
+
+/// Windows does not delete read-only files.
+fn remove_copy(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    fs::remove_file(path)
+}
+
+/// "Report.docx" becomes "Report (label).docx".
+fn name_with_label(path: &Path, label: &str) -> String {
+    let text = |part: Option<&std::ffi::OsStr>| {
+        part.map(|part| part.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut stem = text(path.file_stem());
+    while stem.len() > MAX_STEM_LEN {
+        stem.pop();
+    }
+    // The label comes from the UI, so it must not add path separators.
+    let label: String = label
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || " -.".contains(*ch))
+        .take(40)
+        .collect();
+    let extension = text(path.extension());
+    let dot = if extension.is_empty() { "" } else { "." };
+    format!("{stem} ({label}){dot}{extension}")
 }
 
 /// Write a file so that it exists completely or not at all, even after a power

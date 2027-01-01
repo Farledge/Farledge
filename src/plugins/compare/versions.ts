@@ -50,6 +50,20 @@ export function onlyLineEndingsDiffer({ before, after }: Comparison): boolean {
   )
 }
 
+/** Whether there is a file that its own app could open. */
+export function isOpenable(version: FileVersion): boolean {
+  return ['text', 'image', 'binary', 'tooLarge'].includes(version.type)
+}
+
+/** Part of the name of the opened copy, e.g. "2027-01-31 09.05". */
+export function versionLabel(createdMs: number | null): string {
+  if (createdMs === null) return 'earlier version'
+  const date = new Date(createdMs)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
+  return `${day} ${pad(date.getHours())}.${pad(date.getMinutes())}`
+}
+
 /** What to say where a version cannot be shown. */
 export function describeVersion(version: FileVersion, side: 'before' | 'after'): string {
   switch (version.type) {

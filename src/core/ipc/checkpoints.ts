@@ -231,6 +231,16 @@ export function compareWithCheckpoint(
   return invoke('checkpoint_compare', { root, id, path })
 }
 
+/** Open the saved version with its default app, as a read-only copy. */
+export function openCheckpointVersion(
+  root: string,
+  id: string,
+  path: string,
+  label: string,
+): Promise<void> {
+  return invoke('checkpoint_open_version', { root, id, path, label })
+}
+
 /** `steps` are positions in the list with this token; `null` means all of it. */
 export function restoreCheckpoint(
   root: string,

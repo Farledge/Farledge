@@ -1,17 +1,26 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
-import { FolderOpen, GitCompareArrows, LoaderCircle, RefreshCw } from 'lucide-react'
+import { ExternalLink, FolderOpen, GitCompareArrows, LoaderCircle, RefreshCw } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
 import {
   asCheckpointFailure,
   compareWithCheckpoint,
+  openCheckpointVersion,
   type Comparison,
 } from '../../core/ipc/checkpoints'
+import { openExternal } from '../../core/ipc/fs'
 import { isPathWithin } from '../../lib/path'
 import { TextDiff } from '../shared/TextDiff'
 import { ImageCompare } from './ImageCompare'
 import { Pane, SideLabels, VersionNote } from './Panes'
 import { TableCompare } from './TableCompare'
-import { compareViews, onlyLineEndingsDiffer, textOf, type CompareView } from './versions'
+import {
+  compareViews,
+  isOpenable,
+  onlyLineEndingsDiffer,
+  textOf,
+  versionLabel,
+  type CompareView,
+} from './versions'
 import type { CompareTabMeta } from './index'
 
 // Only needed for Markdown, and large.
@@ -52,11 +61,27 @@ function ToggleButton(props: { active: boolean; onClick: () => void; children: s
   )
 }
 
+function OpenButton(props: { disabled?: boolean; onClick: () => void; children: string }) {
+  return (
+    <button
+      type="button"
+      disabled={props.disabled}
+      onClick={props.onClick}
+      className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.07] px-3 py-1.5 text-[12px] font-medium text-text transition-colors enabled:hover:bg-white/[0.11] disabled:text-faint"
+    >
+      <ExternalLink size={12.5} />
+      {props.children}
+    </button>
+  )
+}
+
 export function CompareViewer({ ctx, tab }: ViewerProps) {
   const { checkpoint, createdMs, path } = tab.meta as CompareTabMeta
   const [comparison, setComparison] = useState<Comparison | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [openError, setOpenError] = useState<string | null>(null)
+  const [opening, setOpening] = useState(false)
   const [loadTick, setLoadTick] = useState(0)
   const [chosenView, setChosenView] = useState<CompareView | null>(null)
   const [mode, setMode] = useState(
@@ -119,6 +144,24 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
       extension: tab.extension,
     })
 
+  const openInApp = async (open: () => Promise<void>) => {
+    setOpening(true)
+    setOpenError(null)
+    try {
+      await open()
+    } catch (reason) {
+      setOpenError(asCheckpointFailure(reason).message)
+    } finally {
+      setOpening(false)
+    }
+  }
+  const openEarlier = () =>
+    void openInApp(() =>
+      openCheckpointVersion(tab.root, checkpoint, path, versionLabel(createdMs)),
+    )
+  const openCurrent = () => void openInApp(() => openExternal(tab.root, tab.path))
+  const canOpenEarlier = !!comparison && isOpenable(comparison.before)
+
   const notice = !comparison
     ? null
     : comparison.isSame
@@ -176,6 +219,18 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
               ))}
             </div>
           )}
+          {view !== null && canOpenEarlier && (
+            <button
+              type="button"
+              title="Open the version from the checkpoint with its default app, as a read-only copy"
+              disabled={opening}
+              onClick={openEarlier}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-text disabled:text-faint"
+            >
+              <ExternalLink size={12} />
+              Open earlier version
+            </button>
+          )}
           <button
             type="button"
             title="Compare again"
@@ -204,6 +259,14 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
           className="selectable shrink-0 border-b border-danger/20 bg-danger/10 px-4 py-1.5 text-[11.5px] text-danger"
         >
           Could not compare: {error}
+        </div>
+      )}
+      {openError && (
+        <div
+          role="alert"
+          className="selectable shrink-0 border-b border-danger/20 bg-danger/10 px-4 py-1.5 text-[11.5px] text-danger"
+        >
+          {openError}
         </div>
       )}
       {notice && (
@@ -245,10 +308,30 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
         ) : (
           <div className="grid h-full grid-cols-2">
             <Pane side="before">
-              <VersionNote version={comparison.before} side="before" />
+              <VersionNote
+                version={comparison.before}
+                side="before"
+                action={
+                  canOpenEarlier && (
+                    <OpenButton disabled={opening} onClick={openEarlier}>
+                      Open earlier version
+                    </OpenButton>
+                  )
+                }
+              />
             </Pane>
             <Pane side="after">
-              <VersionNote version={comparison.after} side="after" />
+              <VersionNote
+                version={comparison.after}
+                side="after"
+                action={
+                  isOpenable(comparison.after) && (
+                    <OpenButton disabled={opening} onClick={openCurrent}>
+                      Open current version
+                    </OpenButton>
+                  )
+                }
+              />
             </Pane>
           </div>
         )}

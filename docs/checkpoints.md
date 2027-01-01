@@ -77,6 +77,7 @@ Rules:
   manifests/<checkpoint id>.json
   blobs/<method>/...
   restore.json        only while a restore is running
+  opened/             copies of earlier versions opened in other apps
 <app_data_dir>/checkpoints/settings.json
                       settings for all projects
 ```
@@ -163,7 +164,16 @@ Clicking a changed file opens a tab with the version from the checkpoint and the
 - If only line endings differ, the tab says so instead of marking every line.
 - In tables, the first row is taken as column names. Rows are matched by their contents, so an inserted row does not make all later ones look changed.
 
-Not covered yet: Word, Excel, PDF, audio and video. They need either a way to extract their contents, or at least a way to open the earlier version in its own app.
+Word, Excel, PDF, audio and video have no comparison view yet. That would need a way to extract their contents.
+
+### Open earlier version
+
+This works for every saved file. It opens the version from the checkpoint with its default app.
+
+- The app gets a verified copy in Farledge's own folder, never the saved version itself. The copy is read-only, because edits to it would be lost.
+- The date is part of the name, as in `Report (2027-01-31 09.05).docx`. Excel cannot open two workbooks with the same name, and people need to tell the versions apart.
+- Copies can hold private data. The cleanup at startup removes those older than a day, and **Clear checkpoints** removes all of them.
+- On Linux, apps installed as Snap or Flatpak may not be allowed to read Farledge's folder.
 
 ## Restoring
 
