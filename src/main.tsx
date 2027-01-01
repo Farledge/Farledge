@@ -30,6 +30,7 @@ import { htmlPlugin } from './plugins/viewer-html'
 import { fallbackPlugin } from './plugins/viewer-fallback'
 import { reviewPlugin } from './plugins/review'
 import { checkpointsPlugin } from './plugins/checkpoints'
+import { comparePlugin } from './plugins/compare'
 import { App } from './App'
 
 async function bootstrap(): Promise<void> {
@@ -53,6 +54,7 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(gitPlugin)
   await ctx.plugin(checkpointsPlugin)
   await ctx.plugin(diffPlugin)
+  await ctx.plugin(comparePlugin)
   await ctx.plugin(terminalPlugin)
   await ctx.plugin(markdownPlugin)
   await ctx.plugin(imagePlugin)

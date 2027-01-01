@@ -76,6 +76,7 @@ pub fn run() {
             commands::checkpoints::checkpoint_cancel,
             commands::checkpoints::checkpoint_changes,
             commands::checkpoints::checkpoint_recovery,
+            commands::checkpoints::checkpoint_compare,
             commands::checkpoints::checkpoint_restore,
             commands::checkpoints::checkpoint_dismiss_restore,
             commands::checkpoints::checkpoint_clear,

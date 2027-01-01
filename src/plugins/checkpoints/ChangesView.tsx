@@ -10,6 +10,7 @@ import {
   type ChangeRow,
 } from '../../lib/checkpointText'
 import { basename, dirname, formatDate } from '../../lib/format'
+import { openCompareTab } from '../compare'
 import { VirtualRows } from '../explorer/VirtualRows'
 import { Notice, PrimaryButton, QuietButton } from './parts'
 
@@ -26,12 +27,21 @@ const TEXT = 'text-[calc(11.5px*var(--ui-scale,1))]'
 export function ChangesView() {
   const ctx = useCordis()
   const { settings } = useSettings()
-  const { target, changes, overview, operation, isOutdated } = useCheckpoints()
+  const { root, target, changes, overview, operation, isOutdated } = useCheckpoints()
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
   const rows = useMemo(() => changeRows(changes?.steps ?? []), [changes])
 
   if (!target || !overview) return null
   const isRecovery = target.type === 'recovery'
+  const compare = (path: string) => {
+    if (!root || !changes) return
+    const checkpoint = overview.checkpoints.find((item) => item.id === changes.checkpoint)
+    openCompareTab(ctx, root, {
+      checkpoint: changes.checkpoint,
+      createdMs: checkpoint?.createdMs ?? null,
+      path,
+    })
+  }
   const summary =
     target.type === 'checkpoint'
       ? overview.checkpoints.find((item) => item.id === target.id)
@@ -140,6 +150,7 @@ export function ChangesView() {
                         : 'Restore…'
                   }
                   disabled={!canRestore}
+                  onCompare={() => compare(row.path)}
                   onRestore={() => void ctx.checkpoints.restore([row.index])}
                 />
               )}
@@ -191,27 +202,43 @@ function ChangeRowItem({
   row,
   action,
   disabled,
+  onCompare,
   onRestore,
 }: {
   row: ChangeRow
   action: string | null
   disabled: boolean
+  onCompare: () => void
   onRestore: () => void
 }) {
   const label = CHANGE_LABELS[row.change]
   const folder = dirname(row.path)
+  const name = (
+    <>
+      <span className={row.change === 'deleted' ? 'text-muted line-through' : 'text-text/90'}>
+        {basename(row.path)}
+      </span>
+      {folder && <span className="ml-1.5 text-faint">{folder}</span>}
+    </>
+  )
   return (
     <div
       title={row.path}
       className={`group mx-1.5 flex h-full items-center gap-2 rounded-md px-2 hover:bg-hover ${TEXT}`}
     >
       {row.isDirectory && <Folder size={12} className="shrink-0 text-sky-300/80" />}
-      <span className="min-w-0 flex-1 truncate">
-        <span className={row.change === 'deleted' ? 'text-muted line-through' : 'text-text/90'}>
-          {basename(row.path)}
-        </span>
-        {folder && <span className="ml-1.5 text-faint">{folder}</span>}
-      </span>
+      {row.isDirectory ? (
+        <span className="min-w-0 flex-1 truncate">{name}</span>
+      ) : (
+        <button
+          type="button"
+          title={`${row.path} — compare versions`}
+          onClick={onCompare}
+          className="h-full min-w-0 flex-1 truncate text-left"
+        >
+          {name}
+        </button>
+      )}
       <span className={`shrink-0 ${label.className}`}>{label.text}</span>
       {action && (
         <button

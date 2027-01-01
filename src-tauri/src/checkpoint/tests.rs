@@ -154,6 +154,9 @@ impl SnapshotStore for Counting {
     fn contains(&self, blob: &str, size: u64) -> bool {
         self.0.contains(blob, size)
     }
+    fn open(&self, blob: &str) -> io::Result<Box<dyn Read>> {
+        self.0.open(blob)
+    }
     fn restore_to(&self, blob: &str, temp: &Path) -> io::Result<()> {
         self.0.restore_to(blob, temp)
     }
@@ -337,6 +340,9 @@ fn full_disk_is_reported_per_file() {
         }
         fn contains(&self, _: &str, _: u64) -> bool {
             false
+        }
+        fn open(&self, _: &str) -> io::Result<Box<dyn Read>> {
+            unreachable!()
         }
         fn restore_to(&self, _: &str, _: &Path) -> io::Result<()> {
             unreachable!()
@@ -663,6 +669,9 @@ impl SnapshotStore for Meddling {
     }
     fn contains(&self, blob: &str, size: u64) -> bool {
         self.inner.contains(blob, size)
+    }
+    fn open(&self, blob: &str) -> io::Result<Box<dyn Read>> {
+        self.inner.open(blob)
     }
     fn restore_to(&self, blob: &str, temp: &Path) -> io::Result<()> {
         self.inner.restore_to(blob, temp)

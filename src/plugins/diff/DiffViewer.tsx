@@ -1,8 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { basicSetup } from 'codemirror'
-import { MergeView, unifiedMergeView } from '@codemirror/merge'
-import { EditorState, type Extension } from '@codemirror/state'
-import { EditorView } from '@codemirror/view'
+import type { EditorView } from '@codemirror/view'
 import {
   Columns2,
   FileWarning,
@@ -24,10 +21,9 @@ import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
 import { usePaneId } from '../../components/PaneContext'
 import { joinPath } from '../../lib/path'
-import { farledgeEditorExtensions } from '../shared/editorTheme'
-import { loadLanguageExtension } from '../shared/languages'
 import { selectionFromView } from '../shared/selection'
 import { FileNotice } from '../shared/FileNotice'
+import { TextDiff } from '../shared/TextDiff'
 
 type DiffMode = 'split' | 'unified'
 
@@ -68,8 +64,6 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
   const [collapse, setCollapse] = useState<boolean>(
     () => ctx.settings.getSnapshot().settings.diff.collapseUnchanged,
   )
-  const [rendering, setRendering] = useState(false)
-  const hostRef = useRef<HTMLDivElement | null>(null)
   /** The diff editor (a, b, or unified) that most recently had focus. */
   const activeEditorRef = useRef<EditorView | null>(null)
 
@@ -119,104 +113,6 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
   }, [tab.root, repoPath, section, loadTick, git.lastUpdatedAt])
 
   const showBody = diff !== null && !diff.isBinary && !diff.tooLarge
-
-  // Build / destroy CodeMirror MergeView or unified editor when inputs change.
-  useEffect(() => {
-    if (!showBody || !diff) return
-    const host = hostRef.current
-    if (!host) return
-
-    let cancelled = false
-    let merge: MergeView | null = null
-    let view: EditorView | null = null
-    setRendering(true)
-    host.innerHTML = ''
-
-    const run = async () => {
-      let language: Extension = []
-      try {
-        language = await loadLanguageExtension(tab.extension, tab.name)
-      } catch (langError) {
-        console.warn('[farledge] diff language support failed to load', langError)
-      }
-      if (cancelled) return
-      host.innerHTML = ''
-      const readOnly: Extension[] = [
-        EditorState.readOnly.of(true),
-        EditorView.editable.of(false),
-      ]
-      const trackFocus = EditorView.updateListener.of((update) => {
-        if (update.focusChanged && update.view.hasFocus) {
-          activeEditorRef.current = update.view
-        }
-      })
-      const collapseConfig = collapse ? { margin: 3, minSize: 4 } : undefined
-      try {
-        if (mode === 'split') {
-          const base: Extension[] = [
-            basicSetup,
-            ...farledgeEditorExtensions,
-            language,
-            ...readOnly,
-            trackFocus,
-          ]
-          merge = new MergeView({
-            a: { doc: diff.original, extensions: base },
-            b: { doc: diff.modified, extensions: base },
-            parent: host,
-            orientation: 'a-b',
-            gutter: true,
-            highlightChanges: true,
-            collapseUnchanged: collapseConfig,
-          })
-          activeEditorRef.current = merge.b
-        } else {
-          view = new EditorView({
-            state: EditorState.create({
-              doc: diff.modified,
-              extensions: [
-                basicSetup,
-                ...farledgeEditorExtensions,
-                language,
-                ...readOnly,
-                trackFocus,
-                unifiedMergeView({
-                  original: diff.original,
-                  mergeControls: false,
-                  highlightChanges: true,
-                  gutter: true,
-                  collapseUnchanged: collapseConfig,
-                }),
-              ],
-            }),
-            parent: host,
-          })
-          activeEditorRef.current = view
-        }
-      } catch (renderError) {
-        console.error('[farledge] failed to render diff', renderError)
-        if (!cancelled) setError(errorText(renderError))
-      } finally {
-        if (!cancelled) setRendering(false)
-      }
-    }
-
-    void run()
-
-    return () => {
-      cancelled = true
-      if (
-        activeEditorRef.current === merge?.a ||
-        activeEditorRef.current === merge?.b ||
-        activeEditorRef.current === view
-      ) {
-        activeEditorRef.current = null
-      }
-      merge?.destroy()
-      view?.destroy()
-      host.innerHTML = ''
-    }
-  }, [showBody, diff, mode, collapse, tab.extension, tab.name])
 
   const openFileTab = () => {
     if (!diffMeta?.relativePath) return
@@ -431,20 +327,18 @@ export function DiffViewer({ ctx, tab }: ViewerProps) {
         )}
 
         {showBody && diff && (
-          <div className="relative h-full w-full">
-            <div
-              ref={hostRef}
-              className={`diff-editor-host h-full w-full ${
-                mode === 'split' ? 'diff-merge-host' : 'diff-unified-host'
-              }`}
-            />
-            {rendering && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-app/60 text-xs text-muted">
-                <LoaderCircle size={14} className="mr-2 animate-spin" />
-                Rendering diff…
-              </div>
-            )}
-          </div>
+          <TextDiff
+            original={diff.original}
+            modified={diff.modified}
+            extension={tab.extension}
+            name={tab.name}
+            mode={mode}
+            collapse={collapse}
+            onActiveEditor={(view) => {
+              activeEditorRef.current = view
+            }}
+            onError={(reason) => setError(errorText(reason))}
+          />
         )}
       </div>
     </div>

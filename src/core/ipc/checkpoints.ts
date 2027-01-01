@@ -76,6 +76,24 @@ export interface CheckpointChanges {
   skipped: { path: string; reason: SkipReason }[]
 }
 
+/** A file at one point in time. */
+export type FileVersion =
+  | { type: 'missing' }
+  | { type: 'notSaved'; reason: NotProtectedReason }
+  | { type: 'folder' }
+  | { type: 'link'; target: string }
+  | { type: 'tooLarge'; size: number }
+  | { type: 'binary'; size: number }
+  | { type: 'text'; size: number; content: string }
+  | { type: 'image'; size: number; mime: string; dataBase64: string }
+
+export interface Comparison {
+  before: FileVersion
+  after: FileVersion
+  /** Both are known to have the same contents. */
+  isSame: boolean
+}
+
 export interface RestoreProblem {
   path: string
   message: string | null
@@ -202,6 +220,15 @@ export function checkpointRecovery(
   handle: OperationHandle,
 ): Promise<CheckpointChanges> {
   return invoke('checkpoint_recovery', { root, choice, ...operationArgs(handle) })
+}
+
+/** A listed file as it was in the checkpoint, and as it is now. */
+export function compareWithCheckpoint(
+  root: string,
+  id: string,
+  path: string,
+): Promise<Comparison> {
+  return invoke('checkpoint_compare', { root, id, path })
 }
 
 /** `steps` are positions in the list with this token; `null` means all of it. */

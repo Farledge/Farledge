@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, and the UI in `src/plugins/checkpoints/`. Checkpoints are only made when the user asks for one, or before a restore.
+Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, the UI in `src/plugins/checkpoints/`, and the comparison in `src/plugins/compare/`. Checkpoints are only made when the user asks for one, or before a restore.
 
 ## Why
 
@@ -145,6 +145,26 @@ Anything inside a folder the checkpoint skipped or could not list is unknown, no
 
 For files without a saved version, we can still say they changed, but cannot show or restore the old contents.
 
+## Comparing
+
+Clicking a changed file opens a tab with the version from the checkpoint and the current one. It follows changes to the file on disk. Unsaved edits are not included.
+
+| Files | View |
+|---|---|
+| Markdown | Both versions rendered side by side, changed blocks marked, scrolling together |
+| CSV, TSV | One table with changed cells, rows and columns marked. Two wide tables would not fit side by side |
+| Images | Side by side, with dimensions and size |
+| SVG | As images, or as text |
+| Other text | The same text comparison as for Git, also available for Markdown, tables and SVG |
+| Everything else | States what each side is, such as its size, or why it has no saved version |
+
+- Saved versions are checked against their hash before they are shown.
+- Limits are those of the normal viewers: 5 MB for text, 20 MB for images. Very long Markdown and tables open as text.
+- If only line endings differ, the tab says so instead of marking every line.
+- In tables, the first row is taken as column names. Rows are matched by their contents, so an inserted row does not make all later ones look changed.
+
+Not covered yet: Word, Excel, PDF, audio and video. They need either a way to extract their contents, or at least a way to open the earlier version in its own app.
+
 ## Restoring
 
 The user can restore one file or everything in a checkpoint.
@@ -250,7 +270,7 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 3. **Progress, cancelling and startup cleanup** (done).
 4. **Clone**: `clone-v1` on macOS, then Linux.
 5. **UI** (first version done): Save checkpoint, protection summary, What changed, Restore, settings. Still missing: asking before an agent starts in a folder that is not protected.
-6. **Compare**: before/after views for Markdown, tables and images.
+6. **Compare** (done for text, Markdown, tables and images): before and after views. Office documents and PDF are still open.
 7. **Later**: agent launch integration, `chunks-v1`, ReFS cloning.
 
 Steps 1 and 2 come before any UI. `copy` comes before `clone` because every platform needs it, and it is the simplest way to prove the safety rules. The UI came before `clone` so that checkpoints can be tried out early.

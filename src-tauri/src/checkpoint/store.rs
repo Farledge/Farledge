@@ -42,6 +42,9 @@ pub trait SnapshotStore: Send + Sync {
     /// Whether the blob exists with this size.
     fn contains(&self, blob: &str, size: u64) -> bool;
 
+    /// Read a blob. The caller checks the contents.
+    fn open(&self, blob: &str) -> io::Result<Box<dyn Read>>;
+
     /// Write a blob to `temp`, which must not exist yet.
     fn restore_to(&self, blob: &str, temp: &Path) -> io::Result<()>;
 
@@ -159,6 +162,10 @@ impl SnapshotStore for CopyStore {
         self.blob_path(blob)
             .and_then(fs::metadata)
             .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+    }
+
+    fn open(&self, blob: &str) -> io::Result<Box<dyn Read>> {
+        Ok(Box::new(File::open(self.blob_path(blob)?)?))
     }
 
     fn restore_to(&self, blob: &str, temp: &Path) -> io::Result<()> {

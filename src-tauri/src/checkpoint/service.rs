@@ -435,6 +435,25 @@ impl CheckpointService {
         Err(error)
     }
 
+    /// Load a saved version into memory and verify it. Meant for small files.
+    pub fn read(&self, stamp: &Stamp, saved: &SavedFile) -> Result<Vec<u8>> {
+        let store = self
+            .store(&saved.method)
+            .ok_or_else(|| CheckpointError::Damaged(format!("unknown method {}", saved.method)))?;
+        let mut bytes = Vec::new();
+        store
+            .open(&saved.blob)?
+            .take(stamp.size.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let (size, hash) = hash_file(&mut &bytes[..])?;
+        if size != stamp.size || saved.hash.as_ref().is_some_and(|want| *want != hash) {
+            return Err(CheckpointError::Damaged(
+                "saved version does not match".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Remove expired checkpoints and saved versions nothing refers to.
     pub fn cleanup(&self, keep: &[String]) -> Result<CleanupReport> {
         let _lock = self.lock()?;

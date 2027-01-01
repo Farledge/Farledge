@@ -3,20 +3,26 @@
 //! listed, even for names that cannot be shown as text.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use super::fs::canonical_root;
+use super::fs::{
+    canonical_root, mime_for_extension, resolve_existing, MAX_BINARY_BYTES, MAX_TEXT_BYTES,
+};
 use crate::checkpoint::{
-    Blocked, Change, CheckpointError, CheckpointService, Control, Manifest, NotProtected, Origin,
-    Outcome, Progress, ProjectSettings, Recovery, RelPath, RestorePlan, Settings, SkipReason,
-    Unprotected,
+    Blocked, Change, CheckpointError, CheckpointService, Control, EntryKind, Manifest,
+    NotProtected, Origin, Outcome, Progress, ProjectSettings, Protection, Recovery, RelPath,
+    RestorePlan, Settings, SkipReason, Unprotected,
 };
 
 const CHANGED_EVENT: &str = "farledge://checkpoints-changed";
@@ -179,6 +185,51 @@ pub struct RestoreResult {
     left_in_place: Vec<Problem>,
     changed: Vec<Problem>,
     failed: Vec<Problem>,
+}
+
+/// One side of a comparison.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Version {
+    /// There is nothing at this path.
+    Missing,
+    /// It existed, but the checkpoint has no copy of it.
+    NotSaved {
+        reason: NotProtected,
+    },
+    Folder,
+    Link {
+        target: String,
+    },
+    TooLarge {
+        size: u64,
+    },
+    /// Neither text nor an image.
+    Binary {
+        size: u64,
+    },
+    Text {
+        size: u64,
+        content: String,
+    },
+    Image {
+        size: u64,
+        mime: &'static str,
+        data_base64: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    before: Version,
+    after: Version,
+    /// Both versions are known to have the same contents.
+    is_same: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -625,6 +676,143 @@ pub async fn checkpoint_restore(
     .await
 }
 
+/// The extension decides what is shown, the contents only whether it is text.
+fn version_of(
+    path: &Path,
+    size: u64,
+    read: impl FnOnce() -> Result<Vec<u8>, CheckpointError>,
+) -> Result<Version, CheckpointError> {
+    let extension = path.extension().map(|ext| ext.to_string_lossy());
+    let mime = mime_for_extension(extension.as_deref());
+    // SVG is text that can be shown as an image as well.
+    let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
+    if size
+        > if is_image {
+            MAX_BINARY_BYTES
+        } else {
+            MAX_TEXT_BYTES
+        }
+    {
+        return Ok(Version::TooLarge { size });
+    }
+    let bytes = read()?;
+    // The current file may have changed since its size was read.
+    let size = bytes.len() as u64;
+    if is_image {
+        return Ok(Version::Image {
+            size,
+            mime,
+            data_base64: STANDARD.encode(bytes),
+        });
+    }
+    if bytes.contains(&0) {
+        return Ok(Version::Binary { size });
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(content) => Version::Text { size, content },
+        Err(_) => Version::Binary { size },
+    })
+}
+
+fn compare(
+    service: &CheckpointService,
+    id: &str,
+    path: &str,
+) -> Result<Comparison, CheckpointError> {
+    let manifest = service.load(id)?;
+    let relative = RelPath(path.into());
+    if !relative.is_contained() {
+        return Err(CheckpointError::NotFound);
+    }
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| shown(&entry.path) == path);
+    let mut saved_hash = None;
+    let before = match entry.map(|entry| &entry.kind) {
+        None => Version::Missing,
+        Some(EntryKind::Directory { .. }) => Version::Folder,
+        Some(EntryKind::Symlink { target }) => Version::Link {
+            target: shown(target),
+        },
+        Some(EntryKind::Other { reason }) => Version::NotSaved { reason: *reason },
+        Some(EntryKind::File { stamp, protection }) => match protection {
+            Protection::NotProtected(reason) => Version::NotSaved { reason: *reason },
+            Protection::Saved(saved) => {
+                saved_hash = saved.hash.clone();
+                version_of(&relative.0, stamp.size, || service.read(stamp, saved))?
+            }
+        },
+    };
+    let relative = entry.map_or(&relative, |entry| &entry.path);
+    let (after, hash) = current_version(service.root(), &relative.0)?;
+    let is_same = match (&before, &after) {
+        (Version::Link { target: a }, Version::Link { target: b }) => a == b,
+        _ => saved_hash.is_some() && saved_hash == hash,
+    };
+    Ok(Comparison {
+        before,
+        after,
+        is_same,
+    })
+}
+
+/// With the content hash of a regular file.
+fn current_version(
+    root: &Path,
+    relative: &Path,
+) -> Result<(Version, Option<String>), CheckpointError> {
+    let path = root.join(relative);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        // The second one means that a parent folder became a file.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok((Version::Missing, None))
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if meta.is_dir() {
+        return Ok((Version::Folder, None));
+    }
+    if meta.file_type().is_symlink() {
+        let target = shown(&RelPath(fs::read_link(&path)?));
+        return Ok((Version::Link { target }, None));
+    }
+    if !meta.is_file() {
+        return Ok((Version::Binary { size: 0 }, None));
+    }
+    // A parent folder may have become a link that leads out of the project.
+    let path = resolve_existing(root, &path.to_string_lossy())
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+    let mut hash = None;
+    let version = version_of(relative, meta.len(), || {
+        let mut bytes = Vec::new();
+        fs::File::open(&path)?
+            .take(MAX_BINARY_BYTES)
+            .read_to_end(&mut bytes)?;
+        hash = Some(blake3::hash(&bytes).to_hex().to_string());
+        Ok(bytes)
+    })?;
+    Ok((version, hash))
+}
+
+/// A file as it was in a checkpoint, and as it is now. `path` is one that was
+/// listed by `checkpoint_changes`.
+#[tauri::command]
+pub async fn checkpoint_compare(
+    app: AppHandle,
+    root: String,
+    id: String,
+    path: String,
+) -> Reply<Comparison> {
+    blocking(move || Ok(compare(&open(&app, &root)?, &id, &path)?)).await
+}
+
 /// Leave the project as an interrupted restore left it.
 #[tauri::command]
 pub async fn checkpoint_dismiss_restore(window: WebviewWindow, root: String) -> Reply<()> {
@@ -652,7 +840,6 @@ pub async fn checkpoint_clear(window: WebviewWindow, root: String) -> Reply<()> 
 mod tests {
     use super::*;
     use crate::checkpoint::Limits;
-    use std::fs;
 
     #[test]
     fn lists_summaries_newest_first_and_notices_removed_ones() {
@@ -683,5 +870,135 @@ mod tests {
         service.clear().unwrap();
         assert_eq!(summaries(&state, &service).unwrap().0.len(), 0);
         assert_eq!(service.used_space(), 0);
+    }
+
+    fn text(content: &str) -> Version {
+        Version::Text {
+            size: content.len() as u64,
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn compares_a_checkpoint_with_the_current_files() {
+        let project = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            reserve: 0,
+            max_file: 1024,
+            ..Limits::default()
+        };
+        let path = |name: &str| project.path().join(name);
+        let service = CheckpointService::open(data.path(), project.path(), limits).unwrap();
+        fs::create_dir(path("docs")).unwrap();
+        fs::write(path("docs/a.md"), "before").unwrap();
+        fs::write(path("same"), "same").unwrap();
+        fs::write(path("gone"), "gone").unwrap();
+        fs::write(path("pic.PNG"), "png").unwrap();
+        fs::write(path("data.bin"), [1, 0, 2]).unwrap();
+        fs::write(path("large"), vec![b'x'; 2000]).unwrap();
+        let id = service.create(&[]).unwrap().id;
+
+        fs::write(path("docs/a.md"), "after").unwrap();
+        fs::remove_file(path("gone")).unwrap();
+        fs::write(path("new"), "new").unwrap();
+        fs::write(path("data.bin"), [0xff, 0xfe]).unwrap();
+        let versions = |name: &str| {
+            let result = compare(&service, &id, name).unwrap();
+            assert_eq!(
+                result.is_same,
+                name == "same" || name == "pic.PNG",
+                "{name}"
+            );
+            (result.before, result.after)
+        };
+        assert_eq!(versions("docs/a.md"), (text("before"), text("after")));
+        assert_eq!(versions("same"), (text("same"), text("same")));
+        assert_eq!(versions("gone"), (text("gone"), Version::Missing));
+        assert_eq!(versions("new"), (Version::Missing, text("new")));
+        assert_eq!(versions("docs"), (Version::Folder, Version::Folder));
+        assert_eq!(
+            versions("data.bin"),
+            (Version::Binary { size: 3 }, Version::Binary { size: 2 })
+        );
+        assert!(matches!(
+            versions("pic.PNG").0,
+            Version::Image {
+                mime: "image/png",
+                ..
+            }
+        ));
+        assert_eq!(
+            versions("large").0,
+            Version::NotSaved {
+                reason: NotProtected::TooLarge
+            }
+        );
+
+        for outside in ["../x", "/etc/hosts", ""] {
+            assert!(compare(&service, &id, outside).is_err());
+        }
+    }
+
+    #[test]
+    fn never_shows_a_damaged_version() {
+        let project = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            reserve: 0,
+            ..Limits::default()
+        };
+        let service = CheckpointService::open(data.path(), project.path(), limits).unwrap();
+        fs::write(project.path().join("a"), "before").unwrap();
+        let manifest = service.create(&[]).unwrap();
+        let (_, _, saved) = manifest.saved_files().next().unwrap();
+        let blob = walk(data.path())
+            .into_iter()
+            .find(|path| path.ends_with(&saved.blob))
+            .unwrap();
+        fs::write(blob, "BEFORE").unwrap();
+        assert!(matches!(
+            compare(&service, &manifest.id, "a"),
+            Err(CheckpointError::Damaged(_))
+        ));
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flat_map(|item| {
+                let path = item.unwrap().path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_read_through_links_that_leave_the_project() {
+        use std::os::unix::fs::symlink;
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            reserve: 0,
+            ..Limits::default()
+        };
+        let service = CheckpointService::open(data.path(), project.path(), limits).unwrap();
+        fs::create_dir(project.path().join("docs")).unwrap();
+        fs::write(project.path().join("docs/a"), "mine").unwrap();
+        let id = service.create(&[]).unwrap().id;
+        fs::remove_dir_all(project.path().join("docs")).unwrap();
+        fs::write(outside.path().join("a"), "secret").unwrap();
+        symlink(outside.path(), project.path().join("docs")).unwrap();
+        assert!(compare(&service, &id, "docs/a").is_err());
+        assert!(matches!(
+            compare(&service, &id, "docs").unwrap().after,
+            Version::Link { .. }
+        ));
     }
 }
