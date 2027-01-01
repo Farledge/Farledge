@@ -11,6 +11,7 @@ import { TerminalService } from './core/services/terminal'
 import { TabService } from './core/services/tabs'
 import { SettingsService } from './core/services/settings'
 import { AnnotationService } from './core/services/annotations'
+import { CheckpointService } from './core/services/checkpoints'
 import { registerCoreCommands } from './core/registerCommands'
 import { installControlBridge } from './core/controlBridge'
 import { sessionBootstrap, sessionTakeWindowRestore } from './core/ipc/session'
@@ -28,6 +29,7 @@ import { tablePlugin } from './plugins/viewer-table'
 import { htmlPlugin } from './plugins/viewer-html'
 import { fallbackPlugin } from './plugins/viewer-fallback'
 import { reviewPlugin } from './plugins/review'
+import { checkpointsPlugin } from './plugins/checkpoints'
 import { App } from './App'
 
 async function bootstrap(): Promise<void> {
@@ -43,11 +45,13 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(TerminalService)
   await ctx.plugin(TabService)
   await ctx.plugin(AnnotationService)
+  await ctx.plugin(CheckpointService)
   registerCoreCommands(ctx)
 
   // Static plugins: each contributes a sidebar view and/or lazy viewer handlers.
   await ctx.plugin(explorerPlugin)
   await ctx.plugin(gitPlugin)
+  await ctx.plugin(checkpointsPlugin)
   await ctx.plugin(diffPlugin)
   await ctx.plugin(terminalPlugin)
   await ctx.plugin(markdownPlugin)

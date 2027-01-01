@@ -10,11 +10,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::control::{Control, Phase, Progress};
 use super::manifest::{
-    path_bytes, Entry, EntryKind, Manifest, NotProtected, Protection, RelPath, SavedFile, Stamp,
-    MANIFEST_VERSION,
+    path_bytes, Entry, EntryKind, Manifest, NotProtected, Origin, Protection, RelPath, SavedFile,
+    Stamp, MANIFEST_VERSION,
 };
 use super::platform::{self, ProjectLock};
 use super::scan::{self, Found, FoundKind};
+use super::settings::ProjectSettings;
 use super::store::{hash_file, CopyStore, SaveError, SnapshotStore};
 
 const MB: u64 = 1024 * 1024;
@@ -144,6 +145,7 @@ pub struct CheckpointService {
     /// In order of preference.
     stores: Vec<Box<dyn SnapshotStore>>,
     limits: Limits,
+    pub(super) settings: ProjectSettings,
     pub(super) control: Control,
     pub(super) trash: Box<TrashFn>,
     /// Makes a restore stop as if the app had crashed after this many steps.
@@ -189,15 +191,39 @@ impl CheckpointService {
         self
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn settings(&self) -> &ProjectSettings {
+        &self.settings
+    }
+
+    pub fn save_settings(&mut self, settings: ProjectSettings) -> Result<()> {
+        settings.save(&self.dir)?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    /// The path of a folder inside the project, as used in the settings.
+    /// `None` for the project itself and anything outside it.
+    pub fn folder_inside(&self, folder: &Path) -> Option<RelPath> {
+        let folder = folder.canonicalize().ok().filter(|path| path.is_dir())?;
+        let path = RelPath(folder.strip_prefix(&self.root).ok()?.to_path_buf());
+        path.is_contained().then_some(path)
+    }
+
     fn open_dir(data_dir: PathBuf, dir: PathBuf, root: PathBuf, limits: Limits) -> Result<Self> {
         platform::create_private_dir(&dir)?;
         platform::create_private_dir(&dir.join("manifests"))?;
         platform::create_private_dir(&dir.join("blobs"))?;
         let copies = CopyStore::new(dir.join("blobs").join(CopyStore::ID))?;
+        let settings = ProjectSettings::load(&dir);
         Ok(Self {
             root,
             data_dir,
             dir,
+            settings,
             stores: vec![Box::new(copies)],
             limits,
             control: Control::default(),
@@ -211,11 +237,11 @@ impl CheckpointService {
     /// removed to make room.
     pub fn create(&self, keep: &[String]) -> Result<Manifest> {
         let _lock = self.lock()?;
-        self.create_locked(keep)
+        self.create_locked(keep, Origin::Manual)
     }
 
-    pub(super) fn create_locked(&self, keep: &[String]) -> Result<Manifest> {
-        let result = self.save_project(keep);
+    pub(super) fn create_locked(&self, keep: &[String], origin: Origin) -> Result<Manifest> {
+        let result = self.save_project(keep, origin);
         if matches!(result, Err(CheckpointError::Cancelled)) {
             // Free the space now. If this fails, the next checkpoint does it.
             let _ = self.sweep_unused();
@@ -223,7 +249,7 @@ impl CheckpointService {
         result
     }
 
-    fn save_project(&self, keep: &[String]) -> Result<Manifest> {
+    fn save_project(&self, keep: &[String], origin: Origin) -> Result<Manifest> {
         let keep = &self.with_pending(keep)?[..];
         let (existing, unreadable) = self.load_all()?;
         let mut draft = Draft {
@@ -238,7 +264,12 @@ impl CheckpointService {
 
         let started_ns = now_ns();
         let id = self.next_id(started_ns)?;
-        let scan = scan::scan(&self.root, &self.data_dir, &self.control)?;
+        let scan = scan::scan(
+            &self.root,
+            &self.data_dir,
+            &self.settings.skip,
+            &self.control,
+        )?;
 
         let mut entries = Vec::with_capacity(scan.found.len());
         let mut to_save = Vec::new();
@@ -334,6 +365,7 @@ impl CheckpointService {
             id,
             root: RelPath(self.root.clone()),
             started_ns,
+            origin,
             entries,
             skipped: scan.skipped,
         };
@@ -344,7 +376,9 @@ impl CheckpointService {
         // that; the next cleanup tries again.
         let mut keep = keep.to_vec();
         keep.push(manifest.id.clone());
-        let _ = self.remove_expired(&keep);
+        let Draft { mut existing, .. } = draft;
+        existing.push(manifest.clone());
+        let _ = self.remove_expired(existing, unreadable, &keep);
         Ok(manifest)
     }
 
@@ -404,7 +438,9 @@ impl CheckpointService {
     /// Remove expired checkpoints and saved versions nothing refers to.
     pub fn cleanup(&self, keep: &[String]) -> Result<CleanupReport> {
         let _lock = self.lock()?;
-        self.remove_expired(&self.with_pending(keep)?)
+        let keep = self.with_pending(keep)?;
+        let (manifests, unreadable) = self.load_all()?;
+        self.remove_expired(manifests, unreadable, &keep)
     }
 
     /// Remove every checkpoint of this project, including unreadable ones.
@@ -585,6 +621,28 @@ impl CheckpointService {
         blobs.add(saved, size, is_full_copy);
     }
 
+    /// Space taken by all saved versions of this project.
+    pub fn used_space(&self) -> u64 {
+        fn size_of(dir: &Path) -> u64 {
+            let items = fs::read_dir(dir).into_iter().flatten().flatten();
+            items
+                .map(|item| match item.metadata() {
+                    Ok(meta) if meta.is_dir() => size_of(&item.path()),
+                    Ok(meta) => meta.len(),
+                    // Removed in the meantime.
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+        size_of(&self.dir.join("blobs"))
+    }
+
+    /// Remove a checkpoint that turned out not to be needed.
+    pub(super) fn discard_checkpoint(&self, id: &str) -> Result<()> {
+        fs::remove_file(self.manifest_path(id)?)?;
+        self.sweep_unused()
+    }
+
     /// `blobs` plus everything the manifests refer to.
     fn blobs_of(&self, manifests: &[Manifest], mut blobs: BlobSet) -> BlobSet {
         for manifest in manifests {
@@ -615,8 +673,13 @@ impl CheckpointService {
         Ok(())
     }
 
-    fn remove_expired(&self, keep: &[String]) -> Result<CleanupReport> {
-        let (manifests, mut unreadable) = self.load_all()?;
+    /// Takes all manifests there are, because reading them again is slow.
+    fn remove_expired(
+        &self,
+        mut manifests: Vec<Manifest>,
+        mut unreadable: Vec<String>,
+        keep: &[String],
+    ) -> Result<CleanupReport> {
         let max_age = i64::try_from(self.limits.max_age.as_nanos()).unwrap_or(i64::MAX);
         let oldest_allowed = now_ns().saturating_sub(max_age);
         let mut removed = Vec::new();
@@ -647,7 +710,10 @@ impl CheckpointService {
         if !removed.is_empty() {
             platform::sync_dir(&self.dir.join("manifests"))?;
         }
-        self.sweep_unused()?;
+        if unreadable.is_empty() {
+            manifests.retain(|manifest| !removed.contains(&manifest.id));
+            self.sweep_except(&self.blobs_of(&manifests, BlobSet::default()))?;
+        }
         Ok(CleanupReport {
             removed,
             unreadable,
@@ -672,7 +738,7 @@ impl CheckpointService {
     }
 
     /// Oldest first.
-    pub(super) fn manifest_ids(&self) -> Result<Vec<String>> {
+    pub fn manifest_ids(&self) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for item in fs::read_dir(self.dir.join("manifests"))? {
             let name = item?.file_name();
@@ -721,18 +787,21 @@ impl CheckpointService {
 /// Write a file so that it exists completely or not at all, even after a power
 /// cut. Only one may be written per folder at a time.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(path);
-    let temp = dir.join("writing.tmp");
-    match fs::remove_file(&temp) {
+    let temp = path.with_file_name("writing.tmp");
+    write_atomic_via(&temp, path, bytes)
+}
+
+pub(super) fn write_atomic_via(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::remove_file(temp) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let mut file = platform::create_private_file(&temp)?;
+    let mut file = platform::create_private_file(temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temp, path)?;
-    platform::sync_dir(dir)
+    fs::rename(temp, path)?;
+    platform::sync_dir(path.parent().unwrap_or(path))
 }
 
 /// Remove expired checkpoints of every project, including ones whose folder is

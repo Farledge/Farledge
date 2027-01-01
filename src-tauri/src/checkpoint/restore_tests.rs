@@ -1,5 +1,5 @@
 use super::*;
-use crate::checkpoint::Limits;
+use crate::checkpoint::{Limits, ProjectSettings};
 use std::collections::BTreeMap;
 use tempfile::TempDir;
 
@@ -387,8 +387,105 @@ fn refuses_to_lose_versions_it_could_not_save() {
     }
     assert_eq!(setup.read("a"), "now over the limit");
     assert_eq!(setup.read("b"), "OTHER");
-    service.restore(&plan, Unprotected::Overwrite).unwrap();
+    // Refused before anything happened, so no checkpoint is left behind.
+    assert_eq!(service.list().unwrap().0.len(), 1);
+    // Agreeing to lose one file does not cover another.
+    match service.restore(&plan, Unprotected::Overwrite(&paths(&["b"]))) {
+        Err(CheckpointError::CannotUndo(list)) => assert_eq!(list, paths(&["a"])),
+        other => panic!("{other:?}"),
+    }
+    service
+        .restore(&plan, Unprotected::Overwrite(&paths(&["a"])))
+        .unwrap();
     assert_eq!(setup.read("a"), "small");
+}
+
+#[test]
+fn restores_only_the_chosen_steps() {
+    let setup = Setup::new();
+    setup.write("docs/deep/a", "a");
+    setup.write("docs/deep/b", "b");
+    setup.write("other", "before");
+    let service = setup.service();
+    let id = service.create(&[]).unwrap().id;
+    fs::remove_dir_all(setup.path("docs")).unwrap();
+    setup.write("other", "after");
+    setup.write("added", "new");
+
+    let plan = service.plan_restore(&id, None).unwrap();
+    let step = |path: &str| {
+        plan.steps
+            .iter()
+            .position(|step| step.path.0 == Path::new(path))
+            .unwrap()
+    };
+    let change = |path: &str| plan.steps[step(path)].change();
+    assert_eq!(change("docs/deep/a"), Change::Deleted);
+    assert_eq!(change("other"), Change::Edited);
+    assert_eq!(change("added"), Change::Added);
+    assert!(plan.steps[step("docs")].is_directory());
+
+    // The folders it needs come along, its neighbours do not.
+    let one = plan.only(&[step("docs/deep/a")]).unwrap();
+    let report = service.restore(&one, Unprotected::Refuse).unwrap();
+    assert_eq!(setup.read("docs/deep/a"), "a");
+    assert!(!setup.path("docs/deep/b").exists());
+    assert_eq!(setup.read("other"), "after");
+    assert!(setup.path("added").exists());
+    let undo = service.load(&report.undo).unwrap();
+    assert_eq!(undo.origin, Origin::BeforeRestore);
+    assert_eq!(service.load(&id).unwrap().origin, Origin::Manual);
+
+    // Choosing a folder includes everything in it.
+    let plan = service.plan_restore(&report.undo, None).unwrap();
+    assert!(plan.only(&[]).is_none());
+    assert!(plan.only(&[99]).is_none());
+    fs::remove_dir_all(setup.path("docs")).unwrap();
+    let plan = service.plan_restore(&id, None).unwrap();
+    let docs = plan
+        .steps
+        .iter()
+        .position(|step| step.path.0 == Path::new("docs"))
+        .unwrap();
+    service
+        .restore(&plan.only(&[docs]).unwrap(), Unprotected::Refuse)
+        .unwrap();
+    assert_eq!(setup.read("docs/deep/b"), "b");
+}
+
+#[test]
+fn a_folder_skipped_later_is_not_treated_as_deleted() {
+    let setup = Setup::new();
+    setup.write("videos/a", "a");
+    setup.write("videos/b", "b");
+    let mut service = setup.service();
+    let before = service.create(&[]).unwrap().id;
+    let videos = service.folder_inside(&setup.path("videos")).unwrap();
+    service
+        .save_settings(ProjectSettings {
+            skip: vec![videos],
+            ..ProjectSettings::default()
+        })
+        .unwrap();
+    assert!(service
+        .plan_restore(&before, None)
+        .unwrap()
+        .steps
+        .is_empty());
+    let after = service.create(&[]).unwrap().id;
+
+    // Its old versions stay usable, but the current one is not saved any more.
+    setup.write("videos/a", "changed");
+    let plan = service.plan_restore(&before, None).unwrap();
+    assert_eq!(plan.steps.len(), 1);
+    assert!(matches!(
+        service.restore(&plan, Unprotected::Refuse),
+        Err(CheckpointError::CannotUndo(_))
+    ));
+
+    // Saving it again later does not make its files look added.
+    service.save_settings(ProjectSettings::default()).unwrap();
+    assert!(service.plan_restore(&after, None).unwrap().steps.is_empty());
 }
 
 #[test]
@@ -516,7 +613,7 @@ mod unix {
         fs::write(outside.path().join("a.txt"), "outside").unwrap();
         symlink(outside.path(), setup.path("docs")).unwrap();
         assert!(matches!(
-            service.restore(&plan, Unprotected::Overwrite),
+            service.restore(&plan, Unprotected::Overwrite(&paths(&["docs/a.txt"]))),
             Err(CheckpointError::ChangedSincePlan(_))
         ));
         let plan = service.plan_restore(&id, None).unwrap();

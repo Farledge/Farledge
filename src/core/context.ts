@@ -8,6 +8,7 @@ import type { GitService } from './services/git'
 import type { TerminalService } from './services/terminal'
 import type { SettingsService } from './services/settings'
 import type { AnnotationService } from './services/annotations'
+import type { CheckpointService } from './services/checkpoints'
 
 declare module 'cordis' {
   interface Context {
@@ -20,6 +21,7 @@ declare module 'cordis' {
     terminal: TerminalService
     settings: SettingsService
     annotations: AnnotationService
+    checkpoints: CheckpointService
   }
 }
 

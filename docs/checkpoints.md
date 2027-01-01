@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **steps 1 and 2 of the plan (store and restore) are implemented** in `src-tauri/src/checkpoint/`. The app only runs the startup cleanup so far; nothing creates checkpoints yet.
+Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, and the UI in `src/plugins/checkpoints/`. Checkpoints are only made when the user asks for one, or before a restore.
 
 ## Why
 
@@ -73,9 +73,12 @@ Rules:
 ```
 <app_data_dir>/checkpoints/<project id>/
   lock
+  settings.json       this project's settings
   manifests/<checkpoint id>.json
   blobs/<method>/...
   restore.json        only while a restore is running
+<app_data_dir>/checkpoints/settings.json
+                      settings for all projects
 ```
 
 - The directory is readable only by the user (`0700` on Unix). Saved copies may hold private data.
@@ -97,6 +100,8 @@ One record per entry:
 | Method and blob | Missing when not protected |
 | Content hash | BLAKE3, see below |
 | Not protected reason | Too large, no space, unreadable, online only, kept changing |
+
+Each manifest also records why it was made: by the user, or before a restore.
 
 The existing `content_version` in `fs.rs` is only meant for comparisons within one app run, so manifests need a stable hash. `copy` computes it while copying. `clone` does not read the file, so the hash is computed afterwards, in the background, from the saved clone.
 
@@ -127,6 +132,7 @@ The watcher's ignore list must not be reused. It contains names like `dist`, `ta
 
 - Skip `node_modules` and `__pycache__` by name.
 - Skip other tool folders only when a file inside confirms what they are: `CACHEDIR.TAG` (written by Cargo, pytest, mypy and ruff) or `pyvenv.cfg` (Python environments).
+- Skip folders the user chose in the settings. Their older saved versions stay usable.
 - Skip `.git`. Restore brings back working files, not commits, branches or the index.
 - List every skipped folder in the protection summary.
 - Do not trigger downloads for online-only cloud files. Mark them not protected.
@@ -145,7 +151,7 @@ The user can restore one file or everything in a checkpoint.
 
 1. **List what will happen**, including files that cannot be restored and why.
 2. **Save a checkpoint of the current state**, so the restore can be undone.
-3. **Check every affected file.** If one changed since the list was made, or its current version could not be saved, nothing is restored. The user can choose to overwrite files that could not be saved.
+3. **Check every affected file.** If one changed since the list was made, or its current version could not be saved, nothing is restored and the checkpoint from step 2 is removed again. The user can choose to overwrite files that could not be saved; this covers only the files they were shown.
 4. **Write `restore.json`** with the affected paths.
 5. For each file, copy the saved version to Farledge's own folder and **check its size and hash**. Look at the target once more, and skip it if it changed. Then swap the file in.
 6. Move files added since the checkpoint to the **system trash**. Never delete them permanently.
@@ -170,8 +176,12 @@ Only macOS has trash support in Farledge. On Windows and Linux, **added files ar
 
 ### For the UI
 
-- Open tabs with unsaved edits must count as conflicts. The backend cannot see them.
-- Show skipped, failed and left-in-place files after every restore, not only a success message.
+- The list of changes stays in Rust. The UI refers to its items by number, so exactly what was listed is restored.
+- Open tabs with unsaved edits count as conflicts: the restore does not start until they are saved or discarded. The backend cannot see them, and a window cannot see the tabs of other windows. There, the editor's own check for changed files protects the edits.
+- **Save checkpoint** says when open tabs have unsaved edits, because only files on disk are saved.
+- Show failed, untouched and left-in-place files after every restore, not only a success message.
+- Mark the list as out of date when files change, instead of comparing again by itself. Agents can change files all the time.
+- An interrupted restore opens the Checkpoints view and stays visible in the status bar until it is settled.
 
 ## When nothing works
 
@@ -186,9 +196,9 @@ Partly protected is the common case, so the summary is specific: "1,204 files pr
 
 ## Limits and cleanup
 
-Starting values, to be tuned on real folders:
+Starting values, to be tuned on real folders. All but the free space can be changed in the settings:
 
-| Limit | Value | Applies to |
+| Limit | Default | Applies to |
 |---|---|---|
 | Largest file | 50 MB | `copy` only |
 | Total size per project | 5 GB | `copy` only |
@@ -200,7 +210,24 @@ Starting values, to be tuned on real folders:
 - Clean up after each new checkpoint, and for all projects when the app starts. Otherwise checkpoints of projects that are never opened again would not expire. An interrupted restore keeps the checkpoints it needs until it is settled.
 - Clones start out free, but hold on to old data as files change. They count toward the free space rule.
 - Use one lock per project, because several windows, or two copies of the app, can open the same folder.
-- Settings shows the space used and a **Clear checkpoints** button.
+
+## Settings
+
+| Setting | Choices | For |
+|---|---|---|
+| Use checkpoints | On, off | The app, and each project |
+| Keep for | 7, 30 or 90 days | The app |
+| Space per project | 1, 5, 20 or 50 GB | The app |
+| Largest file | 50 MB, 200 MB, 1 GB or 4 GB | The app |
+| Folders to skip | Any folder inside the project | Each project |
+
+Each project also shows the space it uses, with a **Clear checkpoints** button.
+
+- Turning checkpoints off stops new ones. Existing ones stay usable until they expire or are cleared. A restore still saves the current state first, because it must be possible to undo it.
+- Rust stores these settings, not the webview like other settings, because the cleanup at startup needs them. If the file cannot be read, checkpoints are kept for the longest time instead of the default, so that nothing is deleted early.
+- **Reset defaults** leaves them alone, and a shorter **Keep for** asks first, because both could delete checkpoints.
+- The storage method and the free space reserve are not settings. The app can pick the best method for each disk, and the reserve keeps the disk from filling up.
+- Restoring has no settings either. What to restore, and whether to overwrite something that cannot be undone, is asked each time.
 
 ## Testing
 
@@ -222,18 +249,18 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 2. **Restore** (done): streaming replace, recovery, conflict checks, trash on macOS.
 3. **Progress, cancelling and startup cleanup** (done).
 4. **Clone**: `clone-v1` on macOS, then Linux.
-5. **UI**: Save checkpoint, protection summary, What changed, Restore.
+5. **UI** (first version done): Save checkpoint, protection summary, What changed, Restore, settings. Still missing: asking before an agent starts in a folder that is not protected.
 6. **Compare**: before/after views for Markdown, tables and images.
 7. **Later**: agent launch integration, `chunks-v1`, ReFS cloning.
 
-Steps 1 and 2 come before any UI. `copy` comes before `clone` because every platform needs it, and it is the simplest way to prove the safety rules.
+Steps 1 and 2 come before any UI. `copy` comes before `clone` because every platform needs it, and it is the simplest way to prove the safety rules. The UI came before `clone` so that checkpoints can be tried out early.
 
 ## Decisions
 
 1. **External drives** use plain copies in v1. Clones would need a hidden folder on the drive.
 2. **Secrets** such as `.env` are saved.
 3. **Checkpoints belong to a project**, with an optional task ID added later.
-4. **Checkpoints expire after 30 days**, in addition to the size limit.
+4. **Checkpoints expire after 30 days** unless the user picks another time, in addition to the size limit.
 
 ## Open questions
 

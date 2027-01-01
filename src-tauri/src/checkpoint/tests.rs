@@ -1,5 +1,6 @@
 use super::*;
 use crate::checkpoint::manifest::SkipReason;
+use crate::checkpoint::Settings;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -709,6 +710,66 @@ fn notices_changes_made_during_a_save() {
             }
         }
     }
+}
+
+#[test]
+fn skips_folders_the_user_chose() {
+    let setup = Setup::new();
+    setup.write("videos/a", "a");
+    setup.write("work/videos/a", "a");
+    setup.write("b", "b");
+    let mut service = setup.service(limits());
+    let root = setup.project.path();
+    assert_eq!(service.folder_inside(root), None);
+    assert_eq!(service.folder_inside(setup.data.path()), None);
+    assert_eq!(service.folder_inside(&root.join("b")), None);
+    let videos = service.folder_inside(&root.join("videos")).unwrap();
+    service
+        .save_settings(ProjectSettings {
+            skip: vec![videos.clone()],
+            ..ProjectSettings::default()
+        })
+        .unwrap();
+
+    // Settings belong to the project, so a new service sees them as well.
+    let manifest = setup.service(limits()).create(&[]).unwrap();
+    assert!(!has(&manifest, "videos/a"));
+    assert!(has(&manifest, "work/videos/a"));
+    assert_eq!(manifest.skipped.len(), 1);
+    assert_eq!(manifest.skipped[0].path, videos);
+    assert_eq!(manifest.skipped[0].reason, SkipReason::UserChoice);
+
+    service.clear().unwrap();
+    assert_eq!(setup.service(limits()).settings().skip, vec![videos]);
+}
+
+#[test]
+fn settings_are_kept_and_never_shorten_the_time_by_accident() {
+    let data = tempfile::tempdir().unwrap();
+    assert_eq!(Settings::load(data.path()), Settings::default());
+    let mine = Settings {
+        enabled: false,
+        keep_days: 90,
+        max_project: 20 * GB,
+        max_file: 200 * MB,
+    };
+    mine.save(data.path()).unwrap();
+    assert_eq!(Settings::load(data.path()), mine);
+    assert_eq!(
+        mine.limits().max_age,
+        Duration::from_secs(90 * 24 * 60 * 60)
+    );
+    assert_eq!(mine.limits().max_file, 200 * MB);
+
+    fs::write(data.path().join("checkpoints/settings.json"), "{").unwrap();
+    assert!(Settings::load(data.path()).keep_days >= 90);
+    let broken = Settings {
+        keep_days: 0,
+        max_project: 0,
+        ..mine
+    };
+    assert!(broken.limits().max_age >= Duration::from_secs(24 * 60 * 60));
+    assert!(broken.limits().max_project > 0);
 }
 
 #[cfg(unix)]

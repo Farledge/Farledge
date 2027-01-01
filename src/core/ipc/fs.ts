@@ -176,11 +176,11 @@ export function createWindow(initialRoot: string | null): Promise<string> {
 }
 
 /** Native folder picker (tauri-plugin-dialog). Returns null when cancelled. */
-export async function pickFolder(): Promise<string | null> {
+export async function pickFolder(title = 'Open Project Folder'): Promise<string | null> {
   const selected = await open({
     directory: true,
     multiple: false,
-    title: 'Open Project Folder',
+    title,
   })
   return typeof selected === 'string' ? selected : null
 }

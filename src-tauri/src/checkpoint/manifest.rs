@@ -206,6 +206,18 @@ pub enum SkipReason {
     Cache,
     /// Farledge's own saved versions.
     Checkpoints,
+    /// Chosen in the settings.
+    UserChoice,
+}
+
+/// Why a checkpoint was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    #[default]
+    Manual,
+    /// So that a restore can be undone.
+    BeforeRestore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +235,8 @@ pub struct Manifest {
     pub root: RelPath,
     /// When the scan started.
     pub started_ns: i64,
+    #[serde(default)]
+    pub origin: Origin,
     /// Sorted by path, so parents come before their contents.
     pub entries: Vec<Entry>,
     pub skipped: Vec<Skipped>,

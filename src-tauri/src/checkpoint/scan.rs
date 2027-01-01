@@ -100,8 +100,8 @@ pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
 
 /// Fails only when the root itself cannot be listed. `own_data` is Farledge's
 /// checkpoint folder, which sits inside the project when that is e.g. the home
-/// folder.
-pub fn scan(root: &Path, own_data: &Path, control: &Control) -> Result<Scan> {
+/// folder. `skip` holds the folders the user excluded.
+pub fn scan(root: &Path, own_data: &Path, skip: &[RelPath], control: &Control) -> Result<Scan> {
     let mut result = Scan {
         found: Vec::new(),
         skipped: Vec::new(),
@@ -155,6 +155,8 @@ pub fn scan(root: &Path, own_data: &Path, control: &Control) -> Result<Scan> {
             } else if file_type.is_dir() {
                 let skip = if path == own_data {
                     Some(SkipReason::Checkpoints)
+                } else if skip.iter().any(|chosen| chosen.0 == relative) {
+                    Some(SkipReason::UserChoice)
                 } else if platform::is_online_only(&meta) {
                     None
                 } else {

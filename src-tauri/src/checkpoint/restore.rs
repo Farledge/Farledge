@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::control::{Phase, Progress};
 use super::manifest::{
-    Entry, EntryKind, Manifest, NotProtected, Protection, RelPath, SavedFile, Stamp,
+    Entry, EntryKind, Manifest, NotProtected, Origin, Protection, RelPath, SavedFile, Stamp,
 };
 use super::platform;
 use super::scan::{self, FoundKind};
@@ -61,7 +61,8 @@ pub struct Step {
 }
 
 /// Why something differs from the checkpoint but cannot be put back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Blocked {
     /// The checkpoint does not contain it.
     NotProtected(NotProtected),
@@ -81,12 +82,22 @@ pub struct RestorePlan {
     continues_pending: bool,
 }
 
+/// How something differs from the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Change {
+    Added,
+    Edited,
+    Deleted,
+    Permissions,
+}
+
 /// What to do about files whose current version could not be saved first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unprotected {
+pub enum Unprotected<'a> {
     Refuse,
-    /// Only after the user agreed to lose the current versions.
-    Overwrite,
+    /// The user agreed to lose the current versions of these.
+    Overwrite(&'a [RelPath]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +220,12 @@ impl CheckpointService {
     /// some files and folders. Nothing is changed.
     pub fn plan_restore(&self, id: &str, only: Option<&[RelPath]>) -> Result<RestorePlan> {
         let manifest = self.load(id)?;
-        let current = scan::scan(&self.root, &self.data_dir, &self.control)?;
+        let current = scan::scan(
+            &self.root,
+            &self.data_dir,
+            &self.settings.skip,
+            &self.control,
+        )?;
         let present: HashMap<&Path, Now> = current
             .found
             .iter()
@@ -404,10 +420,19 @@ impl CheckpointService {
         if pending.is_some() && !plan.continues_pending {
             return Err(CheckpointError::RestorePending);
         }
-        let before = self.create_locked(std::slice::from_ref(&plan.checkpoint))?;
-        self.check_can_undo(plan, &before, unprotected)?;
-        self.check_space(plan)?;
-        self.control.check()?;
+        let before = self.create_locked(
+            std::slice::from_ref(&plan.checkpoint),
+            Origin::BeforeRestore,
+        )?;
+        let checked = self
+            .check_can_undo(plan, &before, unprotected)
+            .and_then(|()| self.check_space(plan))
+            .and_then(|()| self.control.check());
+        if let Err(err) = checked {
+            // Nothing was restored, so there is nothing to undo.
+            let _ = self.discard_checkpoint(&before.id);
+            return Err(err);
+        }
 
         // When continuing an interrupted restore, undoing still means going
         // back to before it first started.
@@ -651,7 +676,10 @@ impl CheckpointService {
         if !changed.is_empty() {
             return Err(CheckpointError::ChangedSincePlan(changed));
         }
-        if !unsaved.is_empty() && unprotected == Unprotected::Refuse {
+        if let Unprotected::Overwrite(agreed) = unprotected {
+            unsaved.retain(|path| !agreed.contains(path));
+        }
+        if !unsaved.is_empty() {
             return Err(CheckpointError::CannotUndo(unsaved));
         }
         Ok(())
@@ -749,7 +777,50 @@ impl CheckpointService {
     }
 }
 
+impl RestorePlan {
+    /// The same plan for some of its steps, plus the folders they need. An
+    /// interrupted restore can only be settled as a whole.
+    pub fn only(&self, chosen: &[usize]) -> Option<RestorePlan> {
+        if self.continues_pending || chosen.is_empty() {
+            return None;
+        }
+        let chosen: Vec<&Path> = chosen
+            .iter()
+            .map(|index| Some(self.steps.get(*index)?.path.0.as_path()))
+            .collect::<Option<_>>()?;
+        let is_needed = |step: &Step| {
+            let path = step.path.0.as_path();
+            chosen.iter().any(|chosen| {
+                path.starts_with(chosen)
+                    || (step.action == Action::CreateDirectory && chosen.starts_with(path))
+            })
+        };
+        let steps = self.steps.iter().filter(|step| is_needed(step));
+        Some(RestorePlan {
+            steps: steps.cloned().collect(),
+            ..self.clone()
+        })
+    }
+
+    pub fn is_recovery(&self) -> bool {
+        self.continues_pending
+    }
+}
+
 impl Step {
+    pub fn change(&self) -> Change {
+        match (&self.action, &self.expected) {
+            (Action::MoveToTrash, _) => Change::Added,
+            (Action::SetPermissions, _) => Change::Permissions,
+            (_, Now::Missing) => Change::Deleted,
+            _ => Change::Edited,
+        }
+    }
+
+    pub fn is_directory(&self) -> bool {
+        self.action == Action::CreateDirectory || self.expected == Now::Directory
+    }
+
     fn new(entry: &Entry, action: Action, expected: Now) -> Self {
         Self {
             path: entry.path.clone(),

@@ -15,6 +15,7 @@ import type { GitSnapshot } from '../services/git'
 import type { TerminalSnapshot } from '../services/terminal'
 import type { SettingsSnapshot } from '../services/settings'
 import type { AnnotationsSnapshot } from '../services/annotations'
+import type { CheckpointsSnapshot } from '../services/checkpoints'
 
 const CordisContext = createContext<Context | null>(null)
 
@@ -99,5 +100,12 @@ export function useAnnotations(): AnnotationsSnapshot {
   const ctx = useCordis()
   const subscribe = useCallback((listener: () => void) => ctx.annotations.subscribe(listener), [ctx])
   const getSnapshot = useCallback(() => ctx.annotations.getSnapshot(), [ctx])
+  return useServiceSnapshot(subscribe, getSnapshot)
+}
+
+export function useCheckpoints(): CheckpointsSnapshot {
+  const ctx = useCordis()
+  const subscribe = useCallback((listener: () => void) => ctx.checkpoints.subscribe(listener), [ctx])
+  const getSnapshot = useCallback(() => ctx.checkpoints.getSnapshot(), [ctx])
   return useServiceSnapshot(subscribe, getSnapshot)
 }
