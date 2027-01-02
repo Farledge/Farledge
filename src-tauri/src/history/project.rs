@@ -24,10 +24,10 @@ __pycache__/
 ";
 
 #[derive(Serialize, Deserialize)]
-struct Project {
+pub(super) struct Project {
     /// To tell whose history this is. Its folder name cannot be turned back.
-    root: RelPath,
-    on: bool,
+    pub(super) root: RelPath,
+    pub(super) on: bool,
 }
 
 /// Deletes the folder again, also after an error.
@@ -131,55 +131,6 @@ fn create_default_ignore(root: &Path) -> io::Result<()> {
     }
     written
 }
-
-/// For all projects. Not in the data folder, which is meant to be movable.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct HistorySettings {
-    /// Bytes.
-    pub max_file: u64,
-}
-
-const MB: u64 = 1024 * 1024;
-
-impl Default for HistorySettings {
-    fn default() -> Self {
-        Self { max_file: 50 * MB }
-    }
-}
-
-impl HistorySettings {
-    pub fn load(app_data_dir: &Path) -> Self {
-        let read = match fs::read(app_data_dir.join(SETTINGS_FILE)) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(io::Error::from),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err),
-        };
-        let settings = read.unwrap_or_else(|err| {
-            eprintln!("[farledge] history settings are unreadable: {err}");
-            Self::default()
-        });
-        settings.in_range()
-    }
-
-    /// Returns what was saved.
-    pub fn save(self, app_data_dir: &Path) -> io::Result<Self> {
-        let settings = self.in_range();
-        fs::create_dir_all(app_data_dir)?;
-        let bytes = serde_json::to_vec_pretty(&settings)?;
-        write_atomic(&app_data_dir.join(SETTINGS_FILE), &bytes)?;
-        Ok(settings)
-    }
-
-    /// A file is read into memory as a whole, so there must be a limit.
-    fn in_range(self) -> Self {
-        Self {
-            max_file: self.max_file.clamp(MB, 200 * MB),
-        }
-    }
-}
-
-const SETTINGS_FILE: &str = "history-settings.json";
 
 #[cfg(test)]
 #[path = "project_tests.rs"]

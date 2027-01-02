@@ -112,7 +112,7 @@ export interface RestoreResult {
 }
 
 export interface CheckpointProgress {
-  phase: 'scanning' | 'saving' | 'comparing' | 'restoring'
+  phase: 'scanning' | 'saving' | 'comparing' | 'restoring' | 'copying'
   items: number
   totalItems: number | null
   bytes: number
@@ -132,6 +132,8 @@ export type CheckpointFailureCode =
   | 'disabled'
   | 'outside'
   | 'outdated'
+  | 'dataFolderMissing'
+  | 'unsuitable'
 
 export interface CheckpointFailure {
   code: CheckpointFailureCode

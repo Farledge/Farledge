@@ -2,10 +2,13 @@ import { Service, type Context } from 'cordis'
 import {
   asHistoryFailure,
   cancelHistoryOperation,
+  changeDataFolder,
+  checkDataFolder,
   deleteHistory,
   dismissHistoryRestore,
   historyOverview,
   listenHistoryChanged,
+  loadDataFolder,
   loadHistorySettings,
   planRestore,
   previewHistory,
@@ -15,6 +18,7 @@ import {
   saveVersion,
   setHistoryOn,
   versionChanges,
+  type DataFolder,
   type HistoryOverview,
   type HistoryPlan,
   type HistoryProgress,
@@ -26,10 +30,17 @@ import {
   type VersionChanges,
 } from '../ipc/history'
 import { confirmAction } from '../dialog'
+import { pickFolder } from '../ipc/fs'
 import { ProjectBuckets, SnapshotNotifier } from '../store'
 import { countOf } from '../../lib/checkpointText'
 import { formatBytes } from '../../lib/format'
-import { countOld, keptSince, restoreQuestion, type OldVersions } from '../../lib/historyText'
+import {
+  countOld,
+  dataFolderQuestion,
+  keptSince,
+  restoreQuestion,
+  type OldVersions,
+} from '../../lib/historyText'
 import { isPathWithin, joinPath } from '../../lib/path'
 
 export type HistoryOperationKind =
@@ -73,6 +84,10 @@ export interface HistorySnapshot extends ProjectHistory {
   root: string | null
   settings: HistorySettings | null
   settingsError: string | null
+  dataFolder: DataFolder | null
+  /** Running while the data folder is changed. */
+  move: Pick<HistoryOperation, 'id' | 'progress' | 'cancelling'> | null
+  moveError: string | null
 }
 
 interface Bucket extends ProjectHistory {
@@ -125,11 +140,17 @@ export class HistoryService extends Service {
   private activeRoot: string | null = null
   private settings: HistorySettings | null = null
   private settingsError: string | null = null
+  private dataFolder: DataFolder | null = null
+  private move: HistorySnapshot['move'] = null
+  private moveError: string | null = null
   private snapshot: HistorySnapshot = {
     ...EMPTY,
     root: null,
     settings: null,
     settingsError: null,
+    dataFolder: null,
+    move: null,
+    moveError: null,
   }
   private readonly notifier = new SnapshotNotifier('history')
 
@@ -154,7 +175,7 @@ export class HistoryService extends Service {
         this.handleFileChanges(root, paths)
       })
       const unlisten = listenHistoryChanged((root) => {
-        if (root === null) void this.loadSettings()
+        if (root === null) void this.reloadAll()
         else if (this.buckets.get(root)?.overview) void this.refresh(root)
       }).catch(() => () => undefined)
       void this.loadSettings()
@@ -182,6 +203,9 @@ export class HistoryService extends Service {
       root: this.activeRoot,
       settings: this.settings,
       settingsError: this.settingsError,
+      dataFolder: this.dataFolder,
+      move: this.move,
+      moveError: this.moveError,
       overview: project.overview,
       loadError: project.loadError,
       actionError: project.actionError,
@@ -249,6 +273,15 @@ export class HistoryService extends Service {
       if (seq === bucket.overviewSeq) {
         this.patch(root, bucket, { loadError: asHistoryFailure(reason).message })
       }
+    }
+  }
+
+  /** After something changed that concerns every project. */
+  private async reloadAll(): Promise<void> {
+    await this.loadSettings()
+    if (this.dataFolder) await this.refreshDataFolder()
+    for (const [root, bucket] of [...this.buckets.entries()]) {
+      if (bucket.overview || bucket.loadError) void this.refresh(root)
     }
   }
 
@@ -580,6 +613,76 @@ export class HistoryService extends Service {
     } catch (reason) {
       this.settingsError = asHistoryFailure(reason).message
     }
+    this.publish()
+  }
+
+  // ---- data folder --------------------------------------------------------
+
+  async refreshDataFolder(): Promise<void> {
+    try {
+      const before = this.dataFolder
+      this.dataFolder = await loadDataFolder()
+      this.moveError = null
+      // Its drive was connected again.
+      if (before?.isMissing && !this.dataFolder.isMissing) void this.refresh()
+    } catch (reason) {
+      this.moveError = asHistoryFailure(reason).message
+    }
+    this.publish()
+  }
+
+  async chooseDataFolder(): Promise<void> {
+    if (this.move) return
+    let folder: string | null = null
+    try {
+      folder = await pickFolder('Folder for Farledge’s Data')
+    } catch (error) {
+      console.error('[farledge] folder picker failed', error)
+    }
+    if (folder) await this.changeDataFolder(folder)
+  }
+
+  resetDataFolder(): Promise<void> {
+    return this.changeDataFolder(null)
+  }
+
+  cancelMove(): void {
+    if (!this.move || this.move.cancelling) return
+    this.move = { ...this.move, cancelling: true }
+    this.publish()
+    void cancelHistoryOperation(this.move.id).catch(() => undefined)
+  }
+
+  /** `null` is the default folder. Asks first. */
+  private async changeDataFolder(path: string | null): Promise<void> {
+    const current = this.dataFolder
+    if (!current || this.move) return
+    const id = nextOperationId()
+    this.move = { id, progress: null, cancelling: false }
+    this.moveError = null
+    this.publish()
+    try {
+      const candidate = await checkDataFolder(path)
+      const { how, message, okLabel } = dataFolderQuestion(current, candidate)
+      if (await confirmAction(message, { title: 'Change Data Folder', okLabel })) {
+        await changeDataFolder(path, how, {
+          id,
+          onProgress: (progress) => {
+            if (this.move?.id !== id) return
+            this.move = { ...this.move, progress }
+            this.publish()
+          },
+        })
+      }
+    } catch (reason) {
+      const failure = asHistoryFailure(reason)
+      if (failure.code !== 'cancelled') this.moveError = failure.message
+    }
+    this.move = null
+    const error = this.moveError
+    await this.reloadAll()
+    // Not replaced by loading the folder successfully.
+    this.moveError = error ?? this.moveError
     this.publish()
   }
 }

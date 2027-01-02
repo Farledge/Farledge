@@ -1,6 +1,6 @@
 # Project History
 
-Status: **steps 1 to 3 of the [plan](#plan) are built.** Versions can be saved, compared, put back and deleted. Agents do not use it yet, and the data folder cannot be changed yet. History replaces [checkpoints](checkpoints.md), which are turned off.
+Status: **all steps of the [plan](#plan) are built.** Agents do not use it yet. Only tested on Linux. History replaces [checkpoints](checkpoints.md), which are turned off.
 
 ## Why
 
@@ -193,6 +193,9 @@ Rules:
 
 - **A missing folder is never replaced with an empty one.** If it is on a drive that is not connected, say so, pause the history, and offer to try again or choose another folder.
 - If the chosen folder already holds Farledge data, ask whether to use it. Never merge or overwrite it.
+- A chosen folder is marked with `farledge-data.json`. An empty folder without it is what a disconnected drive leaves behind, not a new start.
+- If the chosen folder has other files, a folder named `Farledge` is created in it.
+- If the old copy cannot be deleted after a move, Farledge says so and tries again when the settings are opened.
 - Refuse folders inside an open project, because the history would include itself. Opening a project that contains the data folder leaves the data folder out.
 - Warn about network drives and synced folders such as Dropbox. Two computers using the data at the same time can damage it.
 

@@ -117,6 +117,7 @@ const PHASES: Record<CheckpointProgress['phase'], string> = {
   saving: 'Saving files',
   comparing: 'Comparing',
   restoring: 'Restoring',
+  copying: 'Copying',
 }
 
 export function progressText(progress: CheckpointProgress | null): string {

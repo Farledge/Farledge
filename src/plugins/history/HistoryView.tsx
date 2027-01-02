@@ -42,7 +42,10 @@ export function HistoryView() {
       <div className="flex h-full flex-col items-center justify-center gap-3 px-5 text-center">
         <TriangleAlert size={19} strokeWidth={1.7} className="text-danger" />
         <p className={`selectable max-w-[230px] break-words text-muted ${SMALL}`}>{loadError}</p>
-        <QuietButton onClick={() => void ctx.history.refresh()}>Try again</QuietButton>
+        <div className="flex gap-1.5">
+          <QuietButton onClick={() => void ctx.history.refresh()}>Try again</QuietButton>
+          <QuietButton onClick={() => ctx.settings.open()}>Settings</QuietButton>
+        </div>
       </div>
     ) : root ? (
       <div className="flex h-full items-center justify-center gap-2 text-[calc(12px*var(--ui-scale,1))] text-muted">

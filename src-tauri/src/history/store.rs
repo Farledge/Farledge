@@ -51,6 +51,11 @@ pub enum HistoryError {
     NoSpace,
     /// An interrupted undo has to be settled first.
     RestorePending,
+    /// The folder the user chose is not there, for example because its drive is
+    /// not connected.
+    DataFolderMissing(PathBuf),
+    /// Not usable as a data folder, and why.
+    UnsuitableFolder(String),
     /// These files changed since the list was made. Nothing was touched.
     Changed(Vec<RelPath>),
     /// The current versions of these could not be saved. Nothing was touched.
@@ -69,6 +74,10 @@ impl fmt::Display for HistoryError {
             Self::NotFound => write!(f, "Version not found"),
             Self::NoSpace => write!(f, "Not enough free disk space"),
             Self::RestorePending => write!(f, "An interrupted undo must be settled first"),
+            Self::DataFolderMissing(path) => {
+                write!(f, "The data folder is not available: {}", path.display())
+            }
+            Self::UnsuitableFolder(why) => write!(f, "{why}"),
             Self::Changed(_) => write!(f, "Files changed since this list was made"),
             Self::CannotSave(paths) => write!(
                 f,
@@ -253,6 +262,8 @@ pub struct History {
     pub(super) max_file: u64,
     pub(super) control: Control,
     pub(super) trash: Box<TrashFn>,
+    /// False once the data folder was moved elsewhere.
+    in_use: Box<dyn Fn() -> bool + Send + Sync>,
     /// Makes an operation stop as if the app had crashed at this step.
     #[cfg(test)]
     pub(super) crash_at: Option<&'static str>,
@@ -273,9 +284,17 @@ impl History {
             max_file,
             control: Control::default(),
             trash: Box::new(crate::commands::fs::move_to_trash),
+            in_use: Box::new(|| true),
             #[cfg(test)]
             crash_at: None,
         })
+    }
+
+    /// `in_use` tells whether this is still the data folder. It can change while
+    /// waiting for a lock.
+    pub fn while_in_use(mut self, in_use: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.in_use = Box::new(in_use);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -531,19 +550,21 @@ impl History {
     }
 
     pub(super) fn lock(&self) -> Result<platform::ProjectLock> {
-        platform::create_private_dir(&self.data_folder.join("history"))?;
-        platform::create_private_dir(&self.dir)?;
-        let path = self.dir.join("lock");
-        let started = Instant::now();
-        loop {
-            if let Some(lock) = platform::try_lock(&path)? {
-                return Ok(lock);
-            }
-            if started.elapsed() >= LOCK_PATIENCE {
-                return Err(HistoryError::Busy);
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        // Also before, so that nothing is created in a folder that was left.
+        if !(self.in_use)() {
+            return Err(HistoryError::Busy);
         }
+        let histories = self.data_folder.join("history");
+        platform::create_private_dir(&histories)?;
+        platform::create_private_dir(&self.dir)?;
+        let lock = wait_for_lock(&self.dir.join("lock"))?;
+        // A move takes this one first, and then the ones of all projects. So
+        // either it is noticed here, or it waits for the lock above.
+        drop(wait_for_lock(&histories.join(MOVING_LOCK))?);
+        if !(self.in_use)() {
+            return Err(HistoryError::Busy);
+        }
+        Ok(lock)
     }
 
     pub(super) fn crash(&self, _step: &str) -> Result<()> {
@@ -777,6 +798,22 @@ impl History {
             }
         }
         Ok(freed)
+    }
+}
+
+/// Held while the data folder is moved.
+pub(super) const MOVING_LOCK: &str = "moving.lock";
+
+pub(super) fn wait_for_lock(path: &Path) -> Result<platform::ProjectLock> {
+    let started = Instant::now();
+    loop {
+        if let Some(lock) = platform::try_lock(path)? {
+            return Ok(lock);
+        }
+        if started.elapsed() >= LOCK_PATIENCE {
+            return Err(HistoryError::Busy);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

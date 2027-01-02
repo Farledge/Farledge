@@ -1,4 +1,6 @@
 import type {
+  DataFolder,
+  DataFolderCandidate,
   ExcludedReason,
   HistoryBlockedReason,
   HistoryStep,
@@ -121,4 +123,37 @@ export function restoreQuestion(
   }
   lines.push('The current state is saved as a version first, so you can go back.')
   return lines.join('\n\n')
+}
+
+/** What the user agrees to before the data folder changes, and how it changes. */
+export function dataFolderQuestion(
+  current: DataFolder,
+  to: DataFolderCandidate,
+): { how: 'move' | 'leave'; message: string; okLabel: string } {
+  const lines: string[] = []
+  const how = to.hasData || current.isMissing ? 'leave' : 'move'
+  if (how === 'move') {
+    lines.push(
+      `Move Farledge’s data to “${to.path}”?`,
+      'The histories of all projects are copied and checked first. Then they are deleted from the current folder.',
+    )
+  } else {
+    lines.push(
+      to.hasData
+        ? `“${to.path}” already has histories from Farledge. Use them?`
+        : `Start with empty histories in “${to.path}”?`,
+      `The histories in “${current.path}” stay there and are not shown until you choose that folder again. They are not merged.`,
+    )
+  }
+  if (to.warning === 'network') {
+    lines.push(
+      'This may be a network drive. If two computers use it at the same time, the histories can be damaged.',
+    )
+  } else if (to.warning === 'synced') {
+    lines.push(
+      'This folder seems to be synced with other computers. If two of them use it at the same time, the histories can be damaged.',
+    )
+  }
+  const okLabel = how === 'move' ? 'Move' : to.hasData ? 'Use Them' : 'Start Empty'
+  return { how, message: lines.join('\n\n'), okLabel }
 }

@@ -17,10 +17,11 @@ use super::checkpoints::{
     Problem, RecoveryChoice, Reply, RestoreResult, Version as FileVersion,
 };
 use super::fs::canonical_root;
+use super::watcher::WatcherState;
 use crate::checkpoint::{Change, Progress, RelPath};
 use crate::history::{
-    has_ignore_file, uses_git, Blocked, Content, Excluded, History, HistoryError, HistorySettings,
-    Keep, NotIncluded, Outcome, Plan, Reason, Recovery, Version,
+    has_ignore_file, uses_git, Blocked, Candidate, Content, DataFolder, Excluded, History,
+    HistoryError, Keep, NotIncluded, Outcome, Plan, Reason, Recovery, Switch, Version, Warning,
 };
 
 const CHANGED_EVENT: &str = "farledge://history-changed";
@@ -53,6 +54,8 @@ impl From<HistoryError> for Failure {
             HistoryError::NotFound => "notFound",
             HistoryError::NoSpace => "noSpace",
             HistoryError::Damaged(_) => "damaged",
+            HistoryError::DataFolderMissing(_) => "dataFolderMissing",
+            HistoryError::UnsuitableFolder(_) => "unsuitable",
             HistoryError::RestorePending => "restorePending",
             HistoryError::Changed(_) => "changed",
             HistoryError::CannotSave(_) => "cannotUndo",
@@ -245,13 +248,17 @@ pub struct RemoveResult {
     bytes: u64,
 }
 
+fn data_folder(app: &AppHandle) -> Reply<DataFolder> {
+    Ok(DataFolder::new(&data_dir(app)?))
+}
+
 fn open(app: &AppHandle, root: &str) -> Reply<History> {
     let root = canonical_root(root).map_err(|err| Failure::new("io", err))?;
-    let data_dir = data_dir(app)?;
-    // The default folder. One the user chose would have to exist.
-    fs::create_dir_all(&data_dir).map_err(HistoryError::from)?;
-    let settings = HistorySettings::load(&data_dir);
-    Ok(History::open(&data_dir, &root, settings.max_file)?)
+    let folder = data_folder(app)?;
+    let settings = folder.settings()?;
+    let current = folder.current()?;
+    let history = History::open(&current, &root, settings.max_file)?;
+    Ok(history.while_in_use(move || folder.current().is_ok_and(|now| now == current)))
 }
 
 /// Lets other windows update. `root` is `None` when it concerns all projects.
@@ -263,21 +270,117 @@ fn announce(window: &WebviewWindow, root: Option<&str>) {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    max_file: u64,
+}
+
 #[tauri::command]
-pub async fn history_settings(app: AppHandle) -> Reply<HistorySettings> {
-    blocking(move || Ok(HistorySettings::load(&data_dir(&app)?))).await
+pub async fn history_settings(app: AppHandle) -> Reply<SettingsView> {
+    blocking(move || {
+        let max_file = data_folder(&app)?.settings()?.max_file;
+        Ok(SettingsView { max_file })
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn history_save_settings(
     window: WebviewWindow,
-    settings: HistorySettings,
-) -> Reply<HistorySettings> {
+    settings: SettingsView,
+) -> Reply<SettingsView> {
     blocking(move || {
-        let data_dir = data_dir(window.app_handle())?;
-        let saved = settings.save(&data_dir).map_err(HistoryError::from)?;
+        let folder = data_folder(window.app_handle())?;
+        let max_file = folder.set_max_file(settings.max_file)?.max_file;
         announce(&window, None);
-        Ok(saved)
+        Ok(SettingsView { max_file })
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataFolderView {
+    path: String,
+    is_default: bool,
+    /// Its drive may not be connected.
+    is_missing: bool,
+    /// A folder used before, which could not be deleted yet.
+    leftover: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateView {
+    path: String,
+    has_data: bool,
+    warning: Option<Warning>,
+}
+
+fn display(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    // Windows adds this to canonical paths.
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+#[tauri::command]
+pub async fn history_data_folder(app: AppHandle) -> Reply<DataFolderView> {
+    blocking(move || {
+        let folder = data_folder(&app)?;
+        let (path, is_default) = folder.location()?;
+        let is_missing = match folder.current() {
+            Ok(_) => false,
+            Err(HistoryError::DataFolderMissing(_)) => true,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(DataFolderView {
+            path: display(&path),
+            is_default,
+            is_missing,
+            leftover: folder.clean_up().map(|path| display(&path)),
+        })
+    })
+    .await
+}
+
+fn candidate(app: &AppHandle, path: Option<&str>) -> Reply<Candidate> {
+    let projects = app.state::<WatcherState>().roots();
+    let path = path.map(PathBuf::from);
+    Ok(data_folder(app)?.check(path.as_deref(), &projects)?)
+}
+
+/// Look at a folder before changing to it. `None` is the default one.
+#[tauri::command]
+pub async fn history_check_folder(app: AppHandle, path: Option<String>) -> Reply<CandidateView> {
+    blocking(move || {
+        let found = candidate(&app, path.as_deref())?;
+        Ok(CandidateView {
+            path: display(&found.path),
+            has_data: found.has_data,
+            warning: found.warning,
+        })
+    })
+    .await
+}
+
+/// `path` is the one that was checked.
+#[tauri::command]
+pub async fn history_change_folder(
+    window: WebviewWindow,
+    path: Option<String>,
+    how: Switch,
+    operation: String,
+    progress: Channel<Progress>,
+) -> Reply<()> {
+    blocking(move || {
+        let app = window.app_handle();
+        let (_operation, control) = Operation::start(app, operation, progress);
+        let to = candidate(app, path.as_deref())?;
+        let result = data_folder(app)?.switch(&to, how, &control);
+        announce(&window, None);
+        result?;
+        Ok(())
     })
     .await
 }
@@ -687,8 +790,11 @@ mod tests {
         assert!(view.is_on && view.has_ignore_file && view.problem.is_none());
         assert_eq!(view.versions[0].name, "First");
 
-        let id = fs::read_dir(data.path().join("history")).unwrap().next();
-        let objects = id.unwrap().unwrap().path().join("repo/objects");
+        let histories = fs::read_dir(data.path().join("history")).unwrap();
+        let objects = histories
+            .map(|item| item.unwrap().path().join("repo/objects"))
+            .find(|path| path.exists())
+            .unwrap();
         fs::rename(&objects, objects.with_file_name("gone")).unwrap();
         let view = overview(&history);
         assert!(view.is_on && view.problem.is_some());

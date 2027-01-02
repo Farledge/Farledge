@@ -94,20 +94,3 @@ fn preview_equals_the_first_version() {
     fs::write(project.path().join(".gitignore"), "").unwrap();
     assert_eq!(history.preview().unwrap().len(), 1);
 }
-
-#[test]
-fn settings_are_kept_in_range() {
-    let data = tempfile::tempdir().unwrap();
-    let load = || HistorySettings::load(data.path()).max_file;
-    assert_eq!(load(), 50 * MB);
-    HistorySettings { max_file: 10 * MB }
-        .save(data.path())
-        .unwrap();
-    assert_eq!(load(), 10 * MB);
-    HistorySettings { max_file: u64::MAX }
-        .save(data.path())
-        .unwrap();
-    assert_eq!(load(), 200 * MB);
-    fs::write(data.path().join(SETTINGS_FILE), "?").unwrap();
-    assert_eq!(load(), 50 * MB);
-}

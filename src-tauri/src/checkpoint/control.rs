@@ -18,6 +18,8 @@ pub enum Phase {
     /// Comparing the project with a checkpoint.
     Comparing,
     Restoring,
+    /// Moving the data folder.
+    Copying,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

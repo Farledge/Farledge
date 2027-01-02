@@ -8,16 +8,21 @@ import type {
   NotIncludedList,
 } from '../ipc/history'
 import { confirmAction } from '../dialog'
+import { pickFolder } from '../ipc/fs'
 import { HistoryService } from './history'
 
 vi.mock('../dialog', () => ({ confirmAction: vi.fn() }))
+vi.mock('../ipc/fs', () => ({ pickFolder: vi.fn() }))
 vi.mock('../ipc/history', async (original) => ({
   asHistoryFailure: (await original<typeof ipc>()).asHistoryFailure,
   cancelHistoryOperation: vi.fn(),
+  changeDataFolder: vi.fn(),
+  checkDataFolder: vi.fn(),
   deleteHistory: vi.fn(),
   dismissHistoryRestore: vi.fn(),
   historyOverview: vi.fn(),
   listenHistoryChanged: vi.fn(),
+  loadDataFolder: vi.fn(),
   loadHistorySettings: vi.fn(),
   planRestore: vi.fn(),
   previewHistory: vi.fn(),
@@ -292,5 +297,57 @@ describe('putting files back', () => {
     expect(api.cancelHistoryOperation).not.toHaveBeenCalled()
     finish(done)
     await restoring
+  })
+})
+
+describe('the data folder', () => {
+  const folder = { path: '/default', isDefault: true, isMissing: false, leftover: null }
+  const candidate = { path: '/drive/Farledge', hasData: false, warning: null }
+
+  beforeEach(async () => {
+    api.loadDataFolder.mockResolvedValue(folder)
+    api.checkDataFolder.mockResolvedValue(candidate)
+    api.changeDataFolder.mockResolvedValue()
+    vi.mocked(pickFolder).mockResolvedValue('/drive')
+    await service.refreshDataFolder()
+  })
+
+  it('moves the data after asking', async () => {
+    await service.chooseDataFolder()
+    expect(confirm.mock.calls[0][0]).toContain('Move Farledge’s data to “/drive/Farledge”?')
+    expect(api.changeDataFolder.mock.calls[0].slice(0, 2)).toEqual(['/drive', 'move'])
+    expect(service.getSnapshot().move).toBeNull()
+    confirm.mockResolvedValue(false)
+    await service.resetDataFolder()
+    expect(api.changeDataFolder).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves the current data when there is some already, or none can be read', async () => {
+    api.checkDataFolder.mockResolvedValue({ ...candidate, hasData: true, warning: 'synced' })
+    await service.chooseDataFolder()
+    expect(confirm.mock.calls[0][0]).toContain('already has histories')
+    expect(confirm.mock.calls[0][0]).toContain('synced with other computers')
+    api.loadDataFolder.mockResolvedValue({ ...folder, isMissing: true })
+    await service.refreshDataFolder()
+    api.checkDataFolder.mockResolvedValue(candidate)
+    await service.chooseDataFolder()
+    expect(confirm.mock.calls[1][0]).toContain('Start with empty histories')
+    expect(api.changeDataFolder.mock.calls.map((call) => call[1])).toEqual(['leave', 'leave'])
+  })
+
+  it('keeps showing why it failed', async () => {
+    api.checkDataFolder.mockRejectedValue({ code: 'unsuitable', message: 'In a project', paths: [] })
+    await service.chooseDataFolder()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(service.getSnapshot()).toMatchObject({ move: null, moveError: 'In a project' })
+  })
+
+  it('loads the history again when the folder is back', async () => {
+    api.loadDataFolder.mockResolvedValue({ ...folder, isMissing: true })
+    await service.refreshDataFolder()
+    api.historyOverview.mockClear()
+    api.loadDataFolder.mockResolvedValue(folder)
+    await service.refreshDataFolder()
+    expect(api.historyOverview).toHaveBeenCalledTimes(1)
   })
 })

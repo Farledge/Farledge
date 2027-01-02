@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { useCordis, useHistory } from '../core/hooks/useCordis'
 import { countOf } from '../lib/checkpointText'
 import { basename, formatBytes } from '../lib/format'
+import { OperationProgress } from '../plugins/checkpoints/parts'
 import { FieldRow, SegmentedControl, SettingsSection, ToggleSwitch } from './SettingsControls'
 
 const MB = 1024 ** 2
@@ -12,6 +13,79 @@ const FILE_OPTIONS = [10, 50, 100, 200].map((size) => ({
 
 const BUTTON =
   'inline-flex items-center gap-1.5 rounded-lg border border-border bg-white/[0.03] px-2.5 py-1.5 text-[11.5px] font-medium text-muted transition-colors enabled:hover:bg-white/[0.06] enabled:hover:text-text disabled:opacity-40'
+
+export function StorageSettings() {
+  const ctx = useCordis()
+  const { dataFolder, move, moveError } = useHistory()
+
+  useEffect(() => {
+    void ctx.history.refreshDataFolder()
+  }, [ctx])
+
+  return (
+    <SettingsSection
+      title="Storage"
+      description="Where Farledge keeps the histories of your projects. They can grow large."
+    >
+      {dataFolder && (
+        <FieldRow label="Data folder">
+          {dataFolder.isMissing && (
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={move !== null}
+              onClick={() => void ctx.history.refreshDataFolder()}
+            >
+              Try again
+            </button>
+          )}
+          <button
+            type="button"
+            className={BUTTON}
+            disabled={move !== null}
+            onClick={() => void ctx.history.chooseDataFolder()}
+          >
+            Change…
+          </button>
+          {!dataFolder.isDefault && (
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={move !== null}
+              onClick={() => void ctx.history.resetDataFolder()}
+            >
+              Reset…
+            </button>
+          )}
+        </FieldRow>
+      )}
+      {dataFolder && (
+        <p className="selectable font-mono text-[11px] break-all text-muted">{dataFolder.path}</p>
+      )}
+      {dataFolder?.isMissing && (
+        <p role="alert" className="text-[11px] leading-relaxed text-warning">
+          This folder is not available. If it is on a drive, connect it and try again. Until then, no
+          versions are saved. If you choose another folder, the histories here are not moved.
+        </p>
+      )}
+      {dataFolder?.leftover && (
+        <p className="text-[11px] leading-relaxed text-muted">
+          The old copy in {dataFolder.leftover} could not be deleted yet. Farledge will try again.
+        </p>
+      )}
+      {moveError && (
+        <p role="alert" className="text-[11px] text-danger">
+          {moveError}
+        </p>
+      )}
+      {move && (
+        <div className="overflow-hidden rounded-lg border border-border">
+          <OperationProgress operation={move} onCancel={() => ctx.history.cancelMove()} />
+        </div>
+      )}
+    </SettingsSection>
+  )
+}
 
 export function HistorySettings() {
   const ctx = useCordis()

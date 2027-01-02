@@ -22,6 +22,24 @@ export interface HistorySettings {
   maxFile: number
 }
 
+/** Where the histories are. */
+export interface DataFolder {
+  path: string
+  isDefault: boolean
+  /** Its drive may not be connected. */
+  isMissing: boolean
+  /** A folder used before, which could not be deleted yet. */
+  leftover: string | null
+}
+
+export interface DataFolderCandidate {
+  /** May be a new folder inside the chosen one. */
+  path: string
+  /** It has histories already. They are never merged. */
+  hasData: boolean
+  warning: 'network' | 'synced' | null
+}
+
 export interface HistoryVersion {
   id: string
   savedMs: number
@@ -124,6 +142,24 @@ export function loadHistorySettings(): Promise<HistorySettings> {
 
 export function saveHistorySettings(settings: HistorySettings): Promise<HistorySettings> {
   return invoke('history_save_settings', { settings })
+}
+
+export function loadDataFolder(): Promise<DataFolder> {
+  return invoke('history_data_folder')
+}
+
+/** `null` is the default folder. */
+export function checkDataFolder(path: string | null): Promise<DataFolderCandidate> {
+  return invoke('history_check_folder', { path })
+}
+
+/** `leave` keeps the current data where it is, and uses what is in the new folder. */
+export function changeDataFolder(
+  path: string | null,
+  how: 'move' | 'leave',
+  handle: OperationHandle,
+): Promise<void> {
+  return invoke('history_change_folder', { path, how, ...operationArgs(handle) })
 }
 
 export function historyOverview(root: string): Promise<HistoryOverview> {

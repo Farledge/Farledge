@@ -2,12 +2,14 @@
 //! outside the project in a Git repository of Farledge's own. See
 //! `docs/history.md`.
 
+mod data_folder;
 mod project;
 mod restore;
 mod scan;
 mod store;
 
-pub use project::{has_ignore_file, HistorySettings};
+pub use data_folder::{Candidate, DataFolder, HistorySettings, Switch, Warning};
+pub use project::has_ignore_file;
 pub use restore::{
     Blocked, Difference, Outcome, Plan, Recovery, RestoreReport, Step, VersionChanges,
 };

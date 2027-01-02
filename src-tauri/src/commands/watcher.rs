@@ -104,6 +104,16 @@ impl Default for WatcherState {
 }
 
 impl WatcherState {
+    /// The projects open in any window.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Whether any window has this project open. `root` must be canonical.
     pub fn is_watched(&self, root: &Path) -> bool {
         self.watchers

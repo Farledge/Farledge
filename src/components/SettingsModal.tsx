@@ -20,7 +20,7 @@ import {
 import { shortcutLabel } from '../lib/format'
 import { CHECKPOINTS_ENABLED } from '../core/features'
 import { CheckpointSettings } from './CheckpointSettings'
-import { HistorySettings } from './HistorySettings'
+import { HistorySettings, StorageSettings } from './HistorySettings'
 import { FieldRow, SegmentedControl, SettingsSection, ToggleSwitch } from './SettingsControls'
 
 const CUSTOM_FONT = '__custom__'
@@ -796,6 +796,8 @@ export function SettingsModal() {
             </SettingsSection>
 
             <HistorySettings />
+
+            <StorageSettings />
 
             {CHECKPOINTS_ENABLED && <CheckpointSettings />}
 
