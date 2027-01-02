@@ -153,7 +153,7 @@ export interface OperationHandle {
   onProgress: (progress: CheckpointProgress) => void
 }
 
-function operationArgs(handle: OperationHandle) {
+export function operationArgs(handle: OperationHandle) {
   return {
     operation: handle.id,
     progress: new Channel<CheckpointProgress>(handle.onProgress),

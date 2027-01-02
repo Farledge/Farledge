@@ -20,6 +20,7 @@ import {
 import { shortcutLabel } from '../lib/format'
 import { CHECKPOINTS_ENABLED } from '../core/features'
 import { CheckpointSettings } from './CheckpointSettings'
+import { HistorySettings } from './HistorySettings'
 import { FieldRow, SegmentedControl, SettingsSection, ToggleSwitch } from './SettingsControls'
 
 const CUSTOM_FONT = '__custom__'
@@ -494,7 +495,7 @@ export function SettingsModal() {
     const ok = await confirmAction(
       CHECKPOINTS_ENABLED
         ? 'Reset all settings to their defaults? Checkpoint settings stay as they are, because changing them can remove saved versions.'
-        : 'Reset all settings to their defaults?',
+        : 'Reset all settings to their defaults? History settings stay as they are.',
       {
         title: 'Reset Settings',
         okLabel: 'Reset',
@@ -793,6 +794,8 @@ export function SettingsModal() {
                 />
               </FieldRow>
             </SettingsSection>
+
+            <HistorySettings />
 
             {CHECKPOINTS_ENABLED && <CheckpointSettings />}
 

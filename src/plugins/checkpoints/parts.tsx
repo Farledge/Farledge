@@ -7,13 +7,14 @@ const BUTTON =
   'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[calc(11.5px*var(--ui-scale,1))] transition-all disabled:cursor-default'
 
 export function PrimaryButton(props: {
+  type?: 'button' | 'submit'
   disabled?: boolean
-  onClick: () => void
+  onClick?: () => void
   children: ReactNode
 }) {
   return (
     <button
-      type="button"
+      type={props.type ?? 'button'}
       disabled={props.disabled}
       onClick={props.onClick}
       className={`${BUTTON} bg-accent font-semibold text-[#08111f] enabled:hover:brightness-110 disabled:bg-white/[0.05] disabled:text-faint`}
@@ -84,13 +85,16 @@ export function Notice({
 
 export function OperationProgress({
   operation,
+  label,
   onCancel,
 }: {
-  operation: RunningOperation
-  onCancel: () => void
+  operation: Pick<RunningOperation, 'progress' | 'cancelling'>
+  /** For operations that do not report progress. */
+  label?: string
+  onCancel?: () => void
 }) {
   const fraction = progressFraction(operation.progress)
-  const text = operation.cancelling ? 'Stopping' : progressText(operation.progress)
+  const text = operation.cancelling ? 'Stopping' : (label ?? progressText(operation.progress))
   return (
     <div className="shrink-0 border-b border-border px-3 py-2.5">
       <div className="flex items-center gap-2 text-[calc(11.5px*var(--ui-scale,1))] text-muted">
@@ -98,14 +102,16 @@ export function OperationProgress({
         <span className="min-w-0 flex-1 truncate tabular-nums" title={text}>
           {text}
         </span>
-        <button
-          type="button"
-          disabled={operation.cancelling}
-          onClick={onCancel}
-          className="shrink-0 rounded px-1.5 py-0.5 text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-text disabled:text-faint"
-        >
-          Cancel
-        </button>
+        {onCancel && (
+          <button
+            type="button"
+            disabled={operation.cancelling}
+            onClick={onCancel}
+            className="shrink-0 rounded px-1.5 py-0.5 text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-text disabled:text-faint"
+          >
+            Cancel
+          </button>
+        )}
       </div>
       <div
         role="progressbar"

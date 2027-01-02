@@ -1,6 +1,6 @@
 # Project History
 
-Status: **design, nothing is implemented yet.** gix was tested in a temporary folder, see [What was tested](#what-was-tested). History replaces [checkpoints](checkpoints.md), which are turned off.
+Status: **steps 1 and 2 of the [plan](#plan) are built.** Versions can be saved, listed and deleted, but not opened or restored yet. Agents do not use it yet. History replaces [checkpoints](checkpoints.md), which are turned off.
 
 ## Why
 
@@ -38,6 +38,8 @@ The size shown is the one from the settings.
 
 - The UI says "history" and "version", never "gix" or "commit".
 - The answer is remembered for the project and can be changed in the settings.
+- After **Keep history**, the first version is saved right away, so the history is useful from the start.
+- If the folder has no `.gitignore`, the question says that one will be added.
 - After **Not now**, the agent can still be used. The Agent view shows that changes cannot be undone.
 
 ## When versions are saved
@@ -142,6 +144,8 @@ To know that, Farledge records the size and time of files that are not included 
 <data folder>/history/<project id>/
   lock
   project.json     project folder, and whether history is on
+  index.json       what was read for the latest version, so unchanged files are not read again
+  unfinished       exists while writing, so the next save cleans up after an interruption
   repo/            a bare Git repository
 ```
 
@@ -232,7 +236,7 @@ Rust unit tests on temporary folders:
 ## Plan
 
 1. **Store**: save, list, read and remove versions.
-2. **Turning it on**: the question, the default `.gitignore`, settings, and the History view with **Save version**, the files that are not included, and **Delete old versions…**.
+2. **Turning it on**: the question (in the History view until there are agents), the default `.gitignore`, settings, and the History view with **Save version**, the files that are not included, and **Delete old versions…**.
 3. **What changed and undo**, using the existing comparison views.
 4. **Data folder**: choosing and moving it. Before the first release with history, so that large histories do not start in the wrong place.
 

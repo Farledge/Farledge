@@ -97,7 +97,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -131,7 +131,7 @@ impl From<CheckpointError> for Failure {
     }
 }
 
-type Reply<T> = Result<T, Failure>;
+pub(super) type Reply<T> = Result<T, Failure>;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,7 +272,7 @@ pub enum RecoveryChoice {
 }
 
 /// For display only, in the same form as the paths of open tabs.
-fn shown(path: &RelPath) -> String {
+pub(super) fn shown(path: &RelPath) -> String {
     path.0
         .components()
         .map(|part| part.as_os_str().to_string_lossy())
@@ -343,7 +343,7 @@ fn blocked_reason(blocked: Blocked) -> &'static str {
     }
 }
 
-fn data_dir(app: &AppHandle) -> Reply<PathBuf> {
+pub(super) fn data_dir(app: &AppHandle) -> Reply<PathBuf> {
     app.path()
         .app_data_dir()
         .map_err(|err| Failure::new("io", format!("No app data folder: {err}")))
@@ -356,7 +356,7 @@ fn open(app: &AppHandle, root: &str) -> Reply<CheckpointService> {
     Ok(CheckpointService::open(&data_dir, &root, limits)?)
 }
 
-async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
+pub(super) async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(task)
         .await
         .map_err(|err| Failure::new("io", format!("Background task failed: {err}")))?
@@ -386,13 +386,13 @@ fn announce(window: &WebviewWindow, root: Option<&str>) {
 }
 
 /// Registers an operation for as long as it runs.
-struct Operation {
+pub(super) struct Operation {
     app: AppHandle,
     id: String,
 }
 
 impl Operation {
-    fn start(app: &AppHandle, id: String, progress: Channel<Progress>) -> (Self, Control) {
+    pub(super) fn start(app: &AppHandle, id: String, progress: Channel<Progress>) -> (Self, Control) {
         let cancelled = Arc::new(AtomicBool::new(false));
         locked(&app.state::<CheckpointState>().running).insert(id.clone(), cancelled.clone());
         let control = Control::new(cancelled, move |step| {

@@ -82,6 +82,14 @@ pub fn run() {
             commands::checkpoints::checkpoint_restore,
             commands::checkpoints::checkpoint_dismiss_restore,
             commands::checkpoints::checkpoint_clear,
+            commands::history::history_settings,
+            commands::history::history_save_settings,
+            commands::history::history_overview,
+            commands::history::history_set_on,
+            commands::history::history_preview,
+            commands::history::history_save,
+            commands::history::history_remove,
+            commands::history::history_delete,
             ipc_control::control_reply,
         ])
         .setup(|app| {

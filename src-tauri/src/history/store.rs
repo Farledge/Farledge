@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gix::bstr::{BStr, ByteSlice};
 use gix::hash::ObjectId;
@@ -28,6 +28,9 @@ const REASON: &str = "\n\nFarledge-Reason: ";
 const NOT_INCLUDED: &str = "\nFarledge-Not-Included: ";
 const MAX_NAME_LEN: usize = 200;
 const INDEX_VERSION: u32 = 1;
+/// A program that is being started has a copy of the lock for a moment, even
+/// after it was released here.
+const LOCK_PATIENCE: Duration = Duration::from_millis(500);
 const SAVE_ATTEMPTS: u32 = 3;
 /// Longer than the timestamp step of common local filesystems.
 const SETTLE_TIME: Duration = Duration::from_millis(20);
@@ -217,11 +220,12 @@ pub fn uses_git(root: &Path) -> bool {
 
 /// The history of one project.
 pub struct History {
-    root: PathBuf,
-    data_folder: PathBuf,
-    dir: PathBuf,
-    max_file: u64,
-    control: Control,
+    pub(super) root: PathBuf,
+    pub(super) data_folder: PathBuf,
+    /// Created only when there is something to keep.
+    pub(super) dir: PathBuf,
+    pub(super) max_file: u64,
+    pub(super) control: Control,
     /// Makes an operation stop as if the app had crashed at this step.
     #[cfg(test)]
     pub(super) crash_at: Option<&'static str>,
@@ -234,10 +238,7 @@ impl History {
         let root = root.canonicalize()?;
         // Never created here: if it is missing, its drive may not be connected.
         let data_folder = data_folder.canonicalize()?;
-        let histories = data_folder.join("history");
-        let dir = histories.join(project_id(&root));
-        platform::create_private_dir(&histories)?;
-        platform::create_private_dir(&dir)?;
+        let dir = data_folder.join("history").join(project_id(&root));
         Ok(Self {
             root,
             data_folder,
@@ -247,6 +248,10 @@ impl History {
             #[cfg(test)]
             crash_at: None,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Follow and stop operations.
@@ -393,12 +398,16 @@ impl History {
     /// Remove old versions. Everything from the oldest version in `needed` on
     /// stays as well, such as those of the latest task.
     pub fn remove(&self, keep: Keep, needed: &[String]) -> Result<Removed> {
+        let nothing = Removed {
+            versions: 0,
+            bytes: 0,
+        };
+        if !self.repo_dir().exists() {
+            return Ok(nothing);
+        }
         let _lock = self.lock()?;
         let Some(repo) = self.open_existing()? else {
-            return Ok(Removed {
-                versions: 0,
-                bytes: 0,
-            });
+            return Ok(nothing);
         };
         let commits = self.commits(&repo)?;
         let mut kept = commits.len().min(1);
@@ -427,6 +436,9 @@ impl History {
 
     /// Delete the whole history of this project.
     pub fn delete(&self) -> Result<()> {
+        if !self.dir.exists() {
+            return Ok(());
+        }
         let _lock = self.lock()?;
         let _ = fs::remove_file(self.index_file());
         let repo = self.repo_dir();
@@ -474,8 +486,20 @@ impl History {
         platform::sync_dir(&self.dir)
     }
 
-    fn lock(&self) -> Result<platform::ProjectLock> {
-        platform::try_lock(&self.dir.join("lock"))?.ok_or(HistoryError::Busy)
+    pub(super) fn lock(&self) -> Result<platform::ProjectLock> {
+        platform::create_private_dir(&self.data_folder.join("history"))?;
+        platform::create_private_dir(&self.dir)?;
+        let path = self.dir.join("lock");
+        let started = Instant::now();
+        loop {
+            if let Some(lock) = platform::try_lock(&path)? {
+                return Ok(lock);
+            }
+            if started.elapsed() >= LOCK_PATIENCE {
+                return Err(HistoryError::Busy);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn crash(&self, _step: &str) -> Result<()> {
@@ -500,12 +524,7 @@ impl History {
         if !self.repo_dir().exists() {
             let new = self.dir.join("creating");
             remove_folder(&new)?;
-            gix::ThreadSafeRepository::init_opts(
-                &new,
-                gix::create::Kind::Bare,
-                gix::create::Options::default(),
-                repo_options(),
-            )?;
+            create_repo(&new)?;
             fs::rename(&new, self.repo_dir())?;
         }
         self.open_existing()?
@@ -718,6 +737,16 @@ impl History {
     }
 }
 
+pub(super) fn create_repo(dir: &Path) -> Result<gix::Repository> {
+    let repo = gix::ThreadSafeRepository::init_opts(
+        dir,
+        gix::create::Kind::Bare,
+        gix::create::Options::default(),
+        repo_options(),
+    )?;
+    Ok(repo.to_thread_local())
+}
+
 fn repo_options() -> gix::open::Options {
     // Not the user's Git settings, so that the result is the same everywhere.
     let options = gix::open::Options::isolated();
@@ -920,7 +949,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-fn remove_folder(path: &Path) -> io::Result<()> {
+pub(super) fn remove_folder(path: &Path) -> io::Result<()> {
     let items = match fs::read_dir(path) {
         Ok(items) => items,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),

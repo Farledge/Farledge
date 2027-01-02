@@ -2,6 +2,7 @@ pub mod checkpoints;
 pub mod clipboard;
 pub mod fs;
 pub mod git;
+pub mod history;
 pub mod media;
 pub mod pty;
 pub mod session;
