@@ -4,12 +4,12 @@ Status: **design, nothing is implemented yet.**
 
 ## Why
 
-Farledge is for people who let agents work on their files. Today those agents run in the terminal, where Farledge sees only screen output. Starting them itself lets Farledge save a checkpoint before each task, show what the agent is doing, ask before risky steps, and show what changed afterwards.
+Farledge is for people who let agents work on their files. Today those agents run in the terminal, where Farledge sees only screen output. Starting them itself lets Farledge save a version of the files before each task, show what the agent is doing, ask before risky steps, and show what changed afterwards.
 
 ## Goals
 
 - Talk to an agent, watch its work, approve or reject steps, and stop it.
-- Every task starts with a checkpoint and ends with "What changed", without scanning the project for every message.
+- Every task ends with "What changed". In projects with a [history](history.md), it can be undone.
 - The conversation belongs to Farledge. It survives restarts, and can continue with another agent.
 - Work well for people who never start a new conversation.
 
@@ -30,7 +30,7 @@ Agent service (Rust)
   conversations, turns, permissions, handoff
       │               │                │
       ▼               ▼                ▼
-  SQLite         Checkpoints      Agent process
+  SQLite          History         Agent process
                                   ACP over stdin/stdout
                                        │
                                   claude-agent-acp, later codex-acp
@@ -58,24 +58,24 @@ A conversation uses one or more agent sessions over time. A new one starts whene
 A workspace can hold several projects, but it does not own conversations, because adding a folder can turn it into a different workspace.
 
 - A conversation belongs to **one main project**, the active one when it starts. It is the agent's working folder, and the sidebar shows the conversations of the active project.
-- The user can **add other open projects**, such as a backend to its frontend. Farledge never adds them by itself: each one needs a first checkpoint, and gives the agent more files to change by mistake.
+- The user can **add other open projects**, such as a backend to its frontend. Farledge never adds them by itself: each one may need a first version, and gives the agent more files to change by mistake.
 - Added projects are passed as ACP `additionalDirectories`, if the agent supports them. Otherwise the choice is not offered. The full list has to be sent again with every `session/resume` and `session/load`. Adding or removing a project takes effect with the next message, by resuming the session with the new list, or with a handoff if that is not possible.
-- Every included project gets its own checkpoint for each turn. **What changed** groups files by project, and undo covers one project or all of them.
-- If one project is inside another, only the outer one gets a checkpoint.
+- Every included project with a history gets its own versions for each turn. **What changed** groups files by project, and undo covers one project or all of them that have a history.
+- If one project is inside another, only the outer one saves versions.
 - If an included project is missing, say so and let the user remove it from the conversation or cancel. Do not silently continue without it.
 
-Adding projects is not a security limit. An agent can change files in a project that is not included, and those changes are not protected.
+Adding projects is not a security limit. An agent can change files in a project that is not included, and those changes may not be possible to undo.
 
 The UI never says "session". It says **conversation** and **New task**.
 
 ## Storage
 
-One SQLite database for all projects, `<app_data_dir>/agent/conversations.db`, through `rusqlite` with SQLite bundled.
+One SQLite database for all projects, `<data folder>/agent/conversations.db`, through `rusqlite` with SQLite bundled. The user can choose the [data folder](history.md#data-folder).
 
 ```sql
 CREATE TABLE conversations (
   id          TEXT PRIMARY KEY,
-  project_id  TEXT NOT NULL,      -- main project; same ID as checkpoints: hash of the canonical root
+  project_id  TEXT NOT NULL,      -- main project; same ID as the history: hash of the canonical root
   root        TEXT NOT NULL,      -- for display
   title       TEXT,
   created_at  INTEGER NOT NULL,
@@ -110,12 +110,12 @@ CREATE TABLE turns (
   ended_at          INTEGER
 );
 
-CREATE TABLE turn_checkpoints (               -- one row for each project in the turn
+CREATE TABLE turn_versions (                  -- one row for each project in the turn
   turn_id              TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
   project_id           TEXT NOT NULL,
   root                 TEXT NOT NULL,
-  start_checkpoint_id  TEXT,                  -- state before the turn; NULL: none
-  end_checkpoint_id    TEXT,                  -- state after it; NULL: not saved
+  start_version_id     TEXT,                  -- state before the turn; NULL: no history
+  end_version_id       TEXT,                  -- state after it; NULL: not saved
   PRIMARY KEY (turn_id, project_id)
 );
 
@@ -159,17 +159,22 @@ Rules:
 ## One turn
 
 1. **Save the user's message** and a turn with status `preparing`.
-2. **Make sure the checkpoint of every included project is up to date.** Only files changed since the previous turn are saved, and often there are none. The message is sent only after this finishes. If the folder is not protected, ask as described in [checkpoints.md](checkpoints.md).
+2. **Get every included project ready.** The message is sent only after this finishes.
+   - **With a history**: save a version if anything changed since the last one.
+   - **With Git**: if there are uncommitted changes, show "3 files have uncommitted changes". This is only a reminder and blocks nothing. Committing is up to the user.
+   - **With neither**: ask once whether to [keep a history](history.md#asking-the-user).
 3. **Send `session/prompt`** and set the turn to `running`.
 4. **Handle each `session/update`**: show it right away, and save it as described below.
 5. **The response to `session/prompt` ends the turn.** Save its `stopReason`.
-6. **Save the files that changed**, once the agent is quiet. Show **What changed** by comparing with the checkpoints from step 2. The new checkpoints are the starting point for the next turn. If the branch or commit changed, say that restoring files won't undo that.
+6. **Show What changed**, once the agent is quiet.
+   - **With a history**: save another version and compare it with the one from step 2. Offer **Undo**.
+   - **Without**: list the files that changed during the turn. With Git, their diff is against the last commit, so it can include earlier edits, and the UI says so. There is no **Undo**.
 
-How changed files are found without a scan is described in [Following changes](checkpoints.md#following-changes).
+Changed files are found without scanning the whole project, as described in [Following changes](checkpoints.md#following-changes).
 
-**The first message in a project** needs a complete checkpoint, which can take a while in a large folder. Show the progress, and offer **Continue without undo**. That turn then has no checkpoint, and says so. After a restart, Farledge looks for missed changes in the background when the Agent view opens; a message sent before that is done waits for it.
+**The first message in a project with a history** needs a complete first version, which can take a while in a large folder. Show the progress, and offer **Continue without undo**. That turn then has no version, and says so. After a restart, Farledge looks for missed changes in the background when the Agent view opens; a message sent before that is done waits for it.
 
-The checkpoints of the latest turn are kept from being cleaned up while the agent process runs, because background work can still change files.
+The versions of the latest turn are never removed while the agent process runs, because background work can still change files.
 
 Only one turn runs per project at a time. A turn that includes two projects blocks both, and projects inside one another count as the same. With two, "What changed" could not tell their changes apart. Changes the user or other programs make meanwhile are still included, so the UI says "changed during this task", never "changed by the agent".
 
@@ -178,10 +183,10 @@ Only one turn runs per project at a time. A turn that includes two projects bloc
 The end of a turn is not always the end of the work. A command can keep running in the background, and some agents start working again by themselves when it finishes. Without care, those changes would belong to no turn.
 
 - Tool calls still open when a turn ends are shown as **running in the background**, and **What changed** is marked as not final.
-- An update that reports new work while no turn is open starts a turn with origin `agent`. It uses the checkpoint of the turn before it, because its first changes may already have been made.
+- An update that reports new work while no turn is open starts a turn with origin `agent`. It uses the start version of the turn before it, because its first changes may already have been made.
 - Nothing announces the end of such a turn. It ends when no call is open and nothing has arrived for a while (starting value: 10 seconds), or when the user presses **Stop**.
-- **What changed** compares with the checkpoint of the latest user turn until the next one starts. File changes mark it as out of date, as in the Checkpoints view.
-- A message sent meanwhile waits until the agent is quiet, so that its checkpoint does not catch a half-finished change. The user can send it right away with **Stop and send**.
+- **What changed** compares with the start of the latest user turn until the next one starts. File changes mark it as out of date.
+- A message sent meanwhile waits until the agent is quiet, so that its start version does not catch a half-finished change. The user can send it right away with **Stop and send**.
 
 Not every agent reports its background work. A process it left running without a tool call is invisible to Farledge, but its file changes still show up in **What changed**.
 
@@ -221,7 +226,7 @@ The agent asks through `session/request_permission`. The sidebar shows the full 
 - Save each request and its answer as an item.
 - A waiting request is visible in the status bar, also when the sidebar is closed.
 
-**This is not a security boundary.** Agents decide what to ask for, and can act without asking. Checkpoints cover only the project folder, without skipped or unprotected files.
+**This is not a security boundary.** Agents decide what to ask for, and can act without asking. A history covers only the project folder, without files that are [not included](history.md#what-is-included), and projects that use Git have none.
 
 ## Unsaved edits
 
@@ -257,7 +262,7 @@ A **New task** button is always visible. It starts a new conversation; the old o
 
 It can be ignored, and typing continues as before. Farledge does not reset by itself, because the agent could lose details the user expects it to know.
 
-**Old checkpoints** expire, 30 days by default. Those turns say "Undo is no longer available" instead of offering a button that fails.
+**Old versions** may have been removed. Those turns say "Undo is no longer available" instead of offering a button that fails.
 
 ## Handoff to another agent session
 
@@ -266,7 +271,7 @@ Used when switching agents, and when an agent session has to be replaced.
 1. Choosing another agent changes nothing yet. The switch happens with the next message, so it can be undone for free.
 2. Wait until the current agent is quiet, including background work, or let the user stop it. Until then the switch is refused, with the reason shown.
 3. End the old agent's process.
-4. Save a checkpoint, as for every turn.
+4. Get the projects ready, as for every turn.
 5. Create a new agent session and send the handoff together with the user's message.
 6. Show a line in the conversation: "Continued with Codex".
 
@@ -348,17 +353,18 @@ Rust unit tests use a small fake ACP agent, so they need no login or network:
 - Streaming with and without `messageId`, and unknown updates.
 - The agent exits, hangs, or sends broken JSON in the middle of a turn.
 - A stop of Farledge at each step of a turn, then the state after a restart.
-- The prompt is not sent before the checkpoint has finished, unless the user continues without one.
-- A second message without changes in between uses the same checkpoint and does not scan.
-- Changes by background work after a turn are in the next checkpoint.
-- A turn in two projects saves a checkpoint in both before sending, and blocks other turns in both. If one checkpoint fails, nothing is sent without asking.
-- Projects inside one another get one checkpoint.
+- The prompt is not sent before the version is saved, unless the user continues without one.
+- A second message without changes in between uses the same version and does not scan.
+- Changes by background work after a turn are in the next version.
+- A turn in two projects saves a version in both before sending, and blocks other turns in both. If one fails, nothing is sent without asking.
+- Projects inside one another save versions once.
+- In a project that uses Git, a turn never commits, stages or stashes anything.
 - A changed project list is sent again when the session is resumed.
 - Stop during a tool call and during a permission request.
 - `session/load` does not create duplicate items.
 - A handoff respects the size limit, and points to the full transcript when messages were cut.
 - A switch is refused while background work is running.
-- Work after the end of a turn starts an `agent` turn with the right checkpoint, and a message sent meanwhile waits.
+- Work after the end of a turn starts an `agent` turn with the right start version, and a message sent meanwhile waits.
 - An adapter with a wrong checksum is never unpacked or started.
 - Every migration, from each released schema version.
 - Loading the latest page from a conversation with 100,000 items.
@@ -367,11 +373,11 @@ The real adapters are checked by hand before a release.
 
 ## Plan
 
-Before step 3, checkpoints must be able to follow changes, step 4 of the plan in [checkpoints.md](checkpoints.md#plan). Clones can come later.
+Step 3 needs steps 1 to 3 of the plan in [history.md](history.md#plan).
 
 1. **Store**: database, migrations, paging.
 2. **Agent process**: ACP client, turns, work without a prompt, stop, permissions, the Claude profile, tested with the fake agent.
-3. **First UI, Claude only**: sidebar, checkpoint before each turn, What changed, Send to agent, installing the adapter.
+3. **First UI, Claude only**: sidebar, versions before and after each turn, What changed, Undo, Send to agent, installing the adapter.
 4. **Continue after a restart**: resume, load, unknown turns, New task.
 5. **Codex and switching**: second profile, handoff.
 6. **Later**: adding projects to a conversation, search, attachments, more agents, importing terminal conversations.
@@ -388,11 +394,11 @@ When step 3 ships, the README and `architecture.md` must stop saying that Farled
 6. **Switching always starts a new agent session**, also when switching back.
 7. **Asking for permission is the default**, and Farledge never turns it off.
 8. **Two agents first**, Claude and then Codex. Every further agent brings its own differences.
-9. **Git is not needed.** Farledge does not install it or offer it to agents. If agents turn out to need it, offer help with installing it later.
+9. **The `git` program is not needed.** Farledge does not install it or offer it to agents. If agents turn out to need it, offer help with installing it later.
 10. **A conversation starts with the active project only.** Others are added by the user. The database supports this from the start, while the first UI works with one project.
 
 ## Open questions
 
 1. Does Anthropic allow an app like this to start the user's signed-in Claude Code?
-2. How long does the first checkpoint take in large folders, and is waiting for it acceptable?
-3. Should conversations expire like checkpoints, or stay until deleted?
+2. How long does the first version take in large folders, and is waiting for it acceptable?
+3. Should conversations expire, or stay until deleted?
