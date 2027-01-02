@@ -18,6 +18,7 @@ import {
   type TerminalCursorStyle,
 } from '../core/services/settings'
 import { shortcutLabel } from '../lib/format'
+import { CHECKPOINTS_ENABLED } from '../core/features'
 import { CheckpointSettings } from './CheckpointSettings'
 import { FieldRow, SegmentedControl, SettingsSection, ToggleSwitch } from './SettingsControls'
 
@@ -491,7 +492,9 @@ export function SettingsModal() {
 
   const handleReset = async () => {
     const ok = await confirmAction(
-      'Reset all settings to their defaults? Checkpoint settings stay as they are, because changing them can remove saved versions.',
+      CHECKPOINTS_ENABLED
+        ? 'Reset all settings to their defaults? Checkpoint settings stay as they are, because changing them can remove saved versions.'
+        : 'Reset all settings to their defaults?',
       {
         title: 'Reset Settings',
         okLabel: 'Reset',
@@ -791,7 +794,7 @@ export function SettingsModal() {
               </FieldRow>
             </SettingsSection>
 
-            <CheckpointSettings />
+            {CHECKPOINTS_ENABLED && <CheckpointSettings />}
 
             <SettingsSection
               title="File Watcher"
