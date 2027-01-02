@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, the UI in `src/plugins/checkpoints/`, and the comparison in `src/plugins/compare/`. Checkpoints are only made when the user asks for one, or before a restore. While a project is open, later checkpoints look only at what changed. Reading from Git and clones are planned, see [Plan](#plan).
+Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, the UI in `src/plugins/checkpoints/`, and the comparison in `src/plugins/compare/`. Checkpoints are only made when the user asks for one, or before a restore. While a project is open, later checkpoints look only at what changed. Clones are planned, see [Plan](#plan).
 
 ## Why
 
@@ -11,7 +11,7 @@ People will let agents change real files: contracts, spreadsheets, images, notes
 
 ## Goals
 
-- Work for any file type, in any folder, without Git. Where a Git repository exists, use it to save time and space.
+- Work for any file type, in any folder, in the same way with and without Git.
 - Save only what changed. Scanning the whole project is for the first checkpoint and for when changes may have been missed.
 - Handle large files without long waits or wasted space where the filesystem allows it.
 - Keep Farledge fully usable when no storage method works.
@@ -32,7 +32,7 @@ Checkpoint service (one, shared)
         │
         ▼
 Storage methods (swappable, chosen per file)
-  git (read only)  │  clone  │  copy  │  later: chunks
+  clone  │  copy  │  later: chunks
 ```
 
 Both layers live in Rust. The safety rules exist once, in the service. A storage method only saves bytes and gives them back.
@@ -57,47 +57,26 @@ trait SnapshotStore: Send + Sync {
 
 | Method | How | Works on | Cost |
 |---|---|---|---|
-| `git-v1` (planned) | Reads the version the project's Git repository already has | Committed, unchanged files | Nothing is copied |
 | `clone-v1` (planned) | Filesystem copy-on-write | APFS, Btrfs, some XFS; ReFS / Dev Drive later | Almost none until the file changes |
 | `copy-v1` | Full copy | Everywhere | Time and space equal to the file |
 | `chunks-v1` (later) | Content-defined chunks, as used by backup tools | Everywhere | Reads the whole file, stores only new parts |
 
 Rules:
 
-1. **Choose per file.** Use `git` if the repository has exactly this version, then try `clone`, then `copy` if the file fits the limits, otherwise mark it not protected. One project can span several volumes.
+1. **Choose per file.** Try `clone`, then `copy` if the file fits the limits, otherwise mark it not protected. One project can span several volumes.
 2. **Try, don't guess.** `save` answers "unsupported" and the next method gets its turn. Support is never derived from the OS or filesystem name, so no separate probe is needed.
 3. **Clone explicitly.** `std::fs::copy` already clones on some systems, but does not say whether it did. We need to know, because size limits apply only to real copies. Use `clonefile` on macOS and `FICLONE` on Linux; `libc` is already a dependency on both.
 4. **Never use hard links.** An in-place edit would change the saved version too.
 5. **Keep old readers.** A manifest names the method for each file, so reading code stays for as long as checkpoints using it can exist.
 
-### Reading from Git
-
-Most files in a Git project are committed and unchanged, so copying them again wastes time and space. What decides is whether Git has the file, not how big it is:
-
-| File | Saved version comes from |
-|---|---|
-| Committed and unchanged, any size | Git |
-| Edited, new, staged only, or ignored | `clone` or `copy` |
-| In a folder without Git | `clone` or `copy` |
-
-- **Checkpoints never depend on Git.** It only makes them cheaper. Any doubt or error means `clone` or `copy`.
-- **Never write to the repository**: no objects, refs, index updates or hidden repository of our own. Never run its hooks or filters.
-- **Git does not have to be installed.** The planned library is [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`), written in Rust and built into the app, with only the features for reading. `git2` is the fallback choice.
-- A file counts as unchanged when its times and size match the Git index and the index matches the current commit. If its times are too recent to trust, compare the contents.
-- Git must hold exactly the bytes on disk. Files that Git LFS, a filter or line ending conversion changes on checkout use `clone` or `copy`. So do objects missing from a shallow or partial clone, and files in nested repositories and submodules.
-- The manifest records the Git object ID instead of the BLAKE3 hash. It serves the same purpose: the contents are checked against it before they are shown or restored.
-- Git can delete an old object, for example some time after an amended commit or a rebase. That version can then no longer be restored, so the protection summary and the list before a restore check that the objects still exist.
-
-Restoring works the same for every method: the Git reader writes the old version to a temporary file, and the normal restore code checks it and swaps it in. Restore never runs `git checkout`, `reset` or `stash`, because those could change the user's branch or staged files.
-
-`save` only receives an open file, so it cannot look up a Git object. The service asks the Git reader first, by path, and calls `save` only if that finds nothing. Cleanup never touches Git objects, and they do not count toward the size limits.
-
 ### Projects that use Git
 
 Git keeps the history the user chooses to record. Checkpoints are temporary undo, and cover what Git does not: uncommitted edits, new files and ignored files.
 
-- Never commit, stash or create a branch for the user.
-- The Git panel keeps using the installed `git` program, so that SSH keys, signing and the user's settings work. `gix` is only for checkpoints.
+- Never commit, stash or create a branch for the user, and never create a repository.
+- Restore never runs `git checkout`, `reset` or `stash`, because those could change the user's branch or staged files.
+- Files are copied even if the last commit has the same version. Using Git's version was built and measured on the branch `feat/git-source`, and left out: for 10,000 small files it saves 6 MB, and at most 2 seconds once per project. If large projects need it, prefer the installed `git` over a built-in library, and keep saved versions independent of `.git`, because an agent could delete it.
+- The Git panel keeps using the installed `git` program, so that SSH keys, signing and the user's settings work.
 - Each manifest records the current branch and commit (planned). If they differ when comparing or restoring, say: "The branch or commit changed since this checkpoint. Restoring files won't undo that."
 
 ### Workspaces
@@ -139,7 +118,7 @@ One record per entry:
 | Size, modified time, change time, file ID | Used to find changes cheaply. Windows has only size and modified time |
 | Permissions | Unix mode bits, and read-only |
 | Method and blob | Missing when not protected |
-| Content hash | BLAKE3, see below. For `git-v1`, the Git object ID |
+| Content hash | BLAKE3, see below. |
 | Not protected reason | Too large, no space, unreadable, online only, kept changing |
 
 Each manifest also records why it was made: by the user, before a restore, or (planned) for an agent's task.
@@ -354,7 +333,6 @@ All of these run as Rust unit tests on temporary folders:
 - A damaged blob is detected and never replaces the user's file.
 - Following changes gives the same manifest as a full scan after creating, editing, moving and deleting files and folders, including in `dist`, and during the first scan.
 - Lost events and folders that cannot be followed lead to a new scan.
-- Git: unchanged, edited, staged, ignored, LFS and converted files, and a deleted object. The repository is the same byte for byte afterwards.
 - A commit or a branch switch after the checkpoint is reported, and restoring leaves the branch, commit and index alone.
 - Cleanup never removes a blob that is still referenced.
 
@@ -366,11 +344,10 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 2. **Restore** (done): streaming replace, recovery, conflict checks, trash on macOS.
 3. **Progress, cancelling and startup cleanup** (done).
 4. **Following changes** (done; tested on Linux, not yet on macOS; Windows still scans): save only what changed.
-5. **Reading from Git**: `git-v1`. First a small test of how much `gix` adds to the app, and whether it recognizes LFS and converted files.
-6. **Clone**: `clone-v1` on macOS, then Linux.
-7. **UI** (first version done): Save checkpoint, protection summary, What changed, Restore, settings. Still missing: asking before an agent starts in a folder that is not protected.
-8. **Compare** (done for text, Markdown, tables and images): before and after views. Office documents and PDF are still open.
-9. **Later**: `chunks-v1`, ReFS cloning.
+5. **Clone**: `clone-v1` on macOS, then Linux.
+6. **UI** (first version done): Save checkpoint, protection summary, What changed, Restore, settings. Still missing: asking before an agent starts in a folder that is not protected.
+7. **Compare** (done for text, Markdown, tables and images): before and after views. Office documents and PDF are still open.
+8. **Later**: `chunks-v1`, ReFS cloning.
 
 Steps 1 and 2 come before any UI. `copy` comes before `clone` because every platform needs it, and it is the simplest way to prove the safety rules. The UI came before `clone` so that checkpoints can be tried out early.
 
@@ -381,7 +358,7 @@ Steps 1 and 2 come before any UI. `copy` comes before `clone` because every plat
 3. **Checkpoints belong to a project**, with an optional task ID added later.
 4. **Checkpoints expire after 30 days** unless the user picks another time, in addition to the size limit.
 5. **No full scan before each message.** Follow changes, and scan only when some may have been missed.
-6. **Git is a source, not a requirement.** Farledge reads the project's repository with a built-in library and never writes to it.
+6. **`git` for the Git panel, checkpoints for undo.** Checkpoints do not use the project's repository.
 7. **Workspaces own no checkpoints.** Each project has its own.
 
 ## Open questions

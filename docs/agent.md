@@ -367,7 +367,7 @@ The real adapters are checked by hand before a release.
 
 ## Plan
 
-Before step 3, checkpoints must be able to follow changes, step 4 of the plan in [checkpoints.md](checkpoints.md#plan). Reading from Git and clones can come later.
+Before step 3, checkpoints must be able to follow changes, step 4 of the plan in [checkpoints.md](checkpoints.md#plan). Clones can come later.
 
 1. **Store**: database, migrations, paging.
 2. **Agent process**: ACP client, turns, work without a prompt, stop, permissions, the Claude profile, tested with the fake agent.
