@@ -208,8 +208,7 @@ impl CheckpointService {
         let root = root.canonicalize()?;
         platform::create_private_dir(&app_data_dir.join("checkpoints"))?;
         let data_dir = app_data_dir.join("checkpoints").canonicalize()?;
-        let id = blake3::hash(&path_bytes(&root)).to_hex();
-        let dir = data_dir.join(&id[..PROJECT_ID_LEN]);
+        let dir = data_dir.join(project_id(&root));
         Self::open_dir(data_dir, dir, root, limits)
     }
 
@@ -1045,6 +1044,12 @@ impl CheckpointService {
     }
 }
 
+/// Names the folder with Farledge's data about a project. `root` must be
+/// canonical.
+pub(crate) fn project_id(root: &Path) -> String {
+    blake3::hash(&path_bytes(root)).to_hex()[..PROJECT_ID_LEN].to_string()
+}
+
 /// Windows does not delete read-only files.
 fn remove_copy(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -1079,7 +1084,7 @@ fn name_with_label(path: &Path, label: &str) -> String {
 
 /// Write a file so that it exists completely or not at all, even after a power
 /// cut. Only one may be written per folder at a time.
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temp = path.with_file_name("writing.tmp");
     write_atomic_via(&temp, path, bytes)
 }

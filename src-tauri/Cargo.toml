@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Farledge — a lightweight, dark-first desktop project workbench"
 authors = ["Farledge"]
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.95"
 
 [lib]
 name = "farledge_lib"
@@ -22,6 +22,8 @@ serde_json = "1"
 notify = "8.2.0"
 base64 = "0.22.1"
 blake3 = "1"
+# Keeps the history of projects that do not use Git.
+gix = { version = "0.92", default-features = false, features = ["excludes", "parallel", "sha1"] }
 portable-pty = "0.9.0"
 
 [target.'cfg(unix)'.dependencies]

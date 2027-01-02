@@ -65,7 +65,7 @@ impl Control {
     }
 
     /// Report progress, and fail if the operation was cancelled.
-    pub(super) fn step(&self, progress: Progress) -> Result<()> {
+    pub(crate) fn step(&self, progress: Progress) -> Result<()> {
         if let Some(report) = &self.report {
             let is_last = progress.total_items == Some(progress.items);
             let mut last = self.last.lock().unwrap_or_else(|err| err.into_inner());

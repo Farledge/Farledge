@@ -4,7 +4,7 @@
 mod control;
 mod follow;
 mod manifest;
-mod platform;
+pub(crate) mod platform;
 mod restore;
 mod scan;
 mod service;
@@ -21,5 +21,6 @@ pub use restore::{
     Action, Blocked, Change, Outcome, Recovery, RestorePlan, RestoreReport, Step, Unprotected,
 };
 pub use service::{cleanup_all, CheckpointError, CheckpointService, CleanupReport, Limits};
+pub(crate) use service::{project_id, write_atomic};
 pub use settings::{ProjectSettings, Settings};
 pub use store::{CopyStore, SaveError, Saved, SnapshotStore};

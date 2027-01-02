@@ -1,5 +1,6 @@
 pub mod checkpoint;
 mod commands;
+pub mod history;
 pub mod ipc_control;
 
 use commands::checkpoints::{self, CheckpointState};
