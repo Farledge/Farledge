@@ -225,3 +225,50 @@ pub fn try_lock(path: &Path) -> io::Result<Option<ProjectLock>> {
         }
     }
 }
+
+/// Whether the system reports every change below `dir`, or says so when it
+/// lost some. Network drives do not report what other computers change.
+#[cfg(target_os = "linux")]
+pub fn reports_changes(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const WITHOUT_REPORTS: [u32; 9] = [
+        0x6969,      // NFS
+        0x517B,      // SMB
+        0xFF53_4D42, // CIFS
+        0xFE53_4D42, // SMB 2
+        0x6573_5546, // FUSE, e.g. sshfs
+        0x0102_1997, // 9p, e.g. Windows drives in WSL
+        0x00C3_6400, // Ceph
+        0x5346_414F, // AFS
+        0x786F_4256, // VirtualBox shared folders
+    ];
+    let Ok(raw) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `raw` is NUL-terminated and `stat` is only read after success.
+    unsafe {
+        libc::statfs(raw.as_ptr(), stat.as_mut_ptr()) == 0
+            && !WITHOUT_REPORTS.contains(&(stat.assume_init().f_type as u32))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn reports_changes(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(raw) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `raw` is NUL-terminated and `stat` is only read after success.
+    unsafe {
+        libc::statfs(raw.as_ptr(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+    }
+}
+
+/// `notify` 8 does not tell when Windows lost events; version 9 does.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn reports_changes(_dir: &Path) -> bool {
+    false
+}

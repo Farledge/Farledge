@@ -220,12 +220,7 @@ impl CheckpointService {
     /// some files and folders. Nothing is changed.
     pub fn plan_restore(&self, id: &str, only: Option<&[RelPath]>) -> Result<RestorePlan> {
         let manifest = self.load(id)?;
-        let current = scan::scan(
-            &self.root,
-            &self.data_dir,
-            &self.settings.skip,
-            &self.control,
-        )?;
+        let current = scan::scan(&self.scope(), &self.control)?;
         let present: HashMap<&Path, Now> = current
             .found
             .iter()
@@ -423,6 +418,7 @@ impl CheckpointService {
         let before = self.create_locked(
             std::slice::from_ref(&plan.checkpoint),
             Origin::BeforeRestore,
+            None,
         )?;
         let checked = self
             .check_can_undo(plan, &before, unprotected)

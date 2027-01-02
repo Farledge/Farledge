@@ -20,8 +20,9 @@ use tauri_plugin_opener::OpenerExt;
 use super::fs::{
     canonical_root, mime_for_extension, resolve_existing, MAX_BINARY_BYTES, MAX_TEXT_BYTES,
 };
+use super::watcher::WatcherState;
 use crate::checkpoint::{
-    Blocked, Change, CheckpointError, CheckpointService, Control, EntryKind, Manifest,
+    Blocked, Change, CheckpointError, CheckpointService, Control, EntryKind, Follower, Manifest,
     NotProtected, Origin, Outcome, Progress, ProjectSettings, Protection, Recovery, RelPath,
     RestorePlan, Settings, SkipReason, Unprotected,
 };
@@ -39,6 +40,9 @@ pub struct CheckpointState {
     /// By project and checkpoint. Reading large manifests takes a while, and
     /// they never change.
     summaries: Mutex<HashMap<PathBuf, HashMap<String, Summary>>>,
+    /// Projects whose changes are followed, from their first checkpoint until
+    /// no window has them open.
+    followers: Mutex<HashMap<PathBuf, Arc<Follower>>>,
 }
 
 #[derive(Clone)]
@@ -55,6 +59,33 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub fn cleanup_window(state: &CheckpointState, label: &str) {
     locked(&state.plans).retain(|(window, _), _| window != label);
+}
+
+/// Stop following projects that no window has open any more.
+pub fn stop_unused_followers(state: &CheckpointState, watchers: &WatcherState) {
+    locked(&state.followers).retain(|root, _| watchers.is_watched(root));
+}
+
+/// Returns `None` when every checkpoint needs a full scan.
+fn follower(app: &AppHandle, service: &CheckpointService) -> Option<Arc<Follower>> {
+    // Otherwise nothing would tell when to stop.
+    if !app.state::<WatcherState>().is_watched(service.root()) {
+        return None;
+    }
+    let state = app.state::<CheckpointState>();
+    let existing = locked(&state.followers).get(service.root()).cloned();
+    if let Some(follower) = existing.filter(|follower| service.can_use(follower)) {
+        return Some(follower);
+    }
+    // Not under the lock: this lists the whole project, and closing a window
+    // must not wait for it.
+    let started = service.follow().map(Arc::new);
+    let mut followers = locked(&state.followers);
+    match &started {
+        Some(follower) => followers.insert(service.root().to_path_buf(), follower.clone()),
+        None => followers.remove(service.root()),
+    };
+    started
 }
 
 #[derive(Debug, Serialize)]
@@ -497,7 +528,13 @@ pub async fn checkpoint_create(
         if !Settings::load(&data_dir(app)?).enabled || !service.settings().enabled {
             return Err(Failure::new("disabled", "Checkpoints are turned off"));
         }
-        let result = patiently(|| service.create(&[]));
+        let follower = follower(app, &service);
+        let result = patiently(|| service.create_following(&[], follower.as_deref()));
+        // The project may have been closed in the meantime.
+        stop_unused_followers(
+            &app.state::<CheckpointState>(),
+            &app.state::<WatcherState>(),
+        );
         // Even a cancelled one may have removed old checkpoints for room.
         announce(&window, Some(&root));
         Ok(summary(&result?))

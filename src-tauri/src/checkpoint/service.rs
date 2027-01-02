@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::control::{Control, Phase, Progress};
+use super::follow::{Changes, Follower};
 use super::manifest::{
     path_bytes, Entry, EntryKind, Manifest, NotProtected, Origin, Protection, RelPath, SavedFile,
     Stamp, MANIFEST_VERSION,
 };
 use super::platform::{self, ProjectLock};
-use super::scan::{self, Found, FoundKind};
+use super::scan::{self, Found, FoundKind, Scan, Scope};
 use super::settings::ProjectSettings;
 use super::store::{hash_file, CopyStore, SaveError, SnapshotStore};
 
@@ -168,16 +169,37 @@ enum SaveOutcome {
     Vanished,
 }
 
+/// What the next checkpoint needs to know when only changes are looked at.
+/// Reading every manifest again would take longer than a full scan.
+pub(super) struct Base {
+    id: String,
+    /// All checkpoints that `blobs` covers.
+    ids: Vec<String>,
+    blobs: BlobSet,
+    unreadable: Vec<String>,
+}
+
+/// Where a checkpoint starts from.
+struct Start<'a> {
+    draft: Draft<'a>,
+    /// Set when only changes were looked at.
+    base: Option<Manifest>,
+    /// Entries of `base` that did not change.
+    kept: Vec<Entry>,
+    scan: Scan,
+}
+
 /// Progress of a checkpoint that has no manifest yet.
 struct Draft<'a> {
-    existing: Vec<Manifest>,
+    /// Loaded only when needed.
+    existing: Option<Vec<Manifest>>,
     keep: &'a [String],
     /// Used by this checkpoint so far.
     own: BlobSet,
     /// Used by this checkpoint and all existing ones.
     all: BlobSet,
-    /// False while unreadable manifests may refer to unknown blobs.
-    may_sweep: bool,
+    /// While there are any, they may refer to unknown blobs, so none is removed.
+    unreadable: Vec<String>,
 }
 
 impl CheckpointService {
@@ -242,12 +264,63 @@ impl CheckpointService {
     /// Save the project's current state. Checkpoints named in `keep` are never
     /// removed to make room.
     pub fn create(&self, keep: &[String]) -> Result<Manifest> {
-        let _lock = self.lock()?;
-        self.create_locked(keep, Origin::Manual)
+        self.create_following(keep, None)
     }
 
-    pub(super) fn create_locked(&self, keep: &[String], origin: Origin) -> Result<Manifest> {
-        let result = self.save_project(keep, origin);
+    /// Like `create`, but look only where the project changed since the last
+    /// checkpoint made with the same `follower`, if there is one.
+    pub fn create_following(
+        &self,
+        keep: &[String],
+        follower: Option<&Follower>,
+    ) -> Result<Manifest> {
+        let _lock = self.lock()?;
+        self.create_locked(keep, Origin::Manual, follower)
+    }
+
+    /// Start following changes. Returns `None` when that is not possible here.
+    pub fn follow(&self) -> Option<Follower> {
+        Follower::start(self.scope())
+    }
+
+    /// Whether this follower still fits the project and its settings.
+    pub fn can_use(&self, follower: &Follower) -> bool {
+        follower.is_current(&self.scope())
+    }
+
+    pub(super) fn scope(&self) -> Scope {
+        Scope {
+            root: self.root.clone(),
+            own_data: self.data_dir.clone(),
+            skip: self.settings.skip.clone(),
+        }
+    }
+
+    pub(super) fn create_locked(
+        &self,
+        keep: &[String],
+        origin: Origin,
+        follower: Option<&Follower>,
+    ) -> Result<Manifest> {
+        let result = match follower {
+            Some(follower) => {
+                follower.settle();
+                let (changes, base) = follower.take();
+                match self.save_project(keep, origin, base.as_deref(), &changes) {
+                    Ok((manifest, base)) => {
+                        follower.set_base(base);
+                        Ok(manifest)
+                    }
+                    Err(err) => {
+                        follower.put_back(changes);
+                        Err(err)
+                    }
+                }
+            }
+            None => self
+                .save_project(keep, origin, None, &Changes::default())
+                .map(|(manifest, _)| manifest),
+        };
         if matches!(result, Err(CheckpointError::Cancelled)) {
             // Free the space now. If this fails, the next checkpoint does it.
             let _ = self.sweep_unused();
@@ -255,32 +328,120 @@ impl CheckpointService {
         result
     }
 
-    fn save_project(&self, keep: &[String], origin: Origin) -> Result<Manifest> {
-        let keep = &self.with_pending(keep)?[..];
+    /// Look at the whole project.
+    fn start_full<'a>(&self, keep: &'a [String]) -> Result<Start<'a>> {
         let (existing, unreadable) = self.load_all()?;
-        let mut draft = Draft {
+        let draft = Draft {
             all: self.blobs_of(&existing, BlobSet::default()),
             own: BlobSet::default(),
-            existing,
+            existing: Some(existing),
             keep,
-            may_sweep: unreadable.is_empty(),
+            unreadable,
         };
         // Clears what an interrupted checkpoint left behind.
         self.sweep(&draft)?;
+        Ok(Start {
+            draft,
+            base: None,
+            kept: Vec::new(),
+            scan: scan::scan(&self.scope(), &self.control)?,
+        })
+    }
 
+    /// Look only at what changed. Returns `None` when that is not enough.
+    fn start_from<'a>(
+        &self,
+        keep: &'a [String],
+        base: &Base,
+        changes: &Changes,
+    ) -> Result<Option<Start<'a>>> {
+        if changes.everything {
+            return Ok(None);
+        }
+        let manifest = match self.load(&base.id) {
+            Ok(manifest) => manifest,
+            Err(CheckpointError::NotFound | CheckpointError::Damaged(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let update = scan::rescan(&self.scope(), &manifest, &changes.paths, &self.control)?;
+        let Some(update) = update else {
+            return Ok(None);
+        };
+        let mut draft = Draft {
+            all: BlobSet::default(),
+            own: BlobSet::default(),
+            existing: None,
+            keep,
+            unreadable: base.unreadable.clone(),
+        };
+        if self.manifest_ids()? == base.ids {
+            draft.all = base.blobs.clone();
+        } else {
+            self.load_existing(&mut draft)?;
+            let existing = draft.existing.as_deref().unwrap_or_default();
+            draft.all = self.blobs_of(existing, BlobSet::default());
+        }
+        Ok(Some(Start {
+            draft,
+            base: Some(manifest),
+            kept: update.kept,
+            scan: update.scan,
+        }))
+    }
+
+    fn load_existing(&self, draft: &mut Draft) -> Result<()> {
+        if draft.existing.is_none() {
+            let (existing, unreadable) = self.load_all()?;
+            draft.existing = Some(existing);
+            draft.unreadable = unreadable;
+        }
+        Ok(())
+    }
+
+    /// Also returns what the next checkpoint can start from.
+    fn save_project(
+        &self,
+        keep: &[String],
+        origin: Origin,
+        base: Option<&Base>,
+        changes: &Changes,
+    ) -> Result<(Manifest, Base)> {
+        let keep = &self.with_pending(keep)?[..];
         let started_ns = now_ns();
         let id = self.next_id(started_ns)?;
-        let scan = scan::scan(
-            &self.root,
-            &self.data_dir,
-            &self.settings.skip,
-            &self.control,
-        )?;
+        let start = match base {
+            Some(base) => self.start_from(keep, base, changes)?,
+            None => None,
+        };
+        let Start {
+            mut draft,
+            base,
+            kept,
+            scan,
+        } = match start {
+            Some(start) => start,
+            None => self.start_full(keep)?,
+        };
+        let scanned_ns = base
+            .as_ref()
+            .map(|base| base.scanned_ns.unwrap_or(base.started_ns));
 
-        let mut entries = Vec::with_capacity(scan.found.len());
+        for entry in &kept {
+            if let EntryKind::File {
+                stamp,
+                protection: Protection::Saved(saved),
+            } = &entry.kind
+            {
+                self.record(&mut draft.own, saved, stamp.size);
+            }
+        }
+        let mut entries = kept;
+        entries.reserve(scan.found.len());
         let mut to_save = Vec::new();
         {
-            let previous = draft.existing.last();
+            let previous = base
+                .as_ref()
+                .or_else(|| draft.existing.as_ref().and_then(|existing| existing.last()));
             let known: HashMap<&RelPath, (&Stamp, &SavedFile)> = previous
                 .iter()
                 .flat_map(|manifest| manifest.saved_files())
@@ -371,6 +532,7 @@ impl CheckpointService {
             id,
             root: RelPath(self.root.clone()),
             started_ns,
+            scanned_ns,
             origin,
             entries,
             skipped: scan.skipped,
@@ -382,10 +544,24 @@ impl CheckpointService {
         // that; the next cleanup tries again.
         let mut keep = keep.to_vec();
         keep.push(manifest.id.clone());
-        let Draft { mut existing, .. } = draft;
-        existing.push(manifest.clone());
-        let _ = self.remove_expired(existing, unreadable, &keep);
-        Ok(manifest)
+        // If some are removed below, this no longer matches, and the next
+        // checkpoint counts again.
+        let ids = self.manifest_ids().unwrap_or_default();
+        let is_due = scanned_ns.is_none() || ids.iter().any(|id| is_expired(id, &self.limits));
+        if is_due && self.load_existing(&mut draft).is_ok() {
+            let mut existing = draft.existing.take().unwrap_or_default();
+            if existing.last().map_or(true, |last| last.id != manifest.id) {
+                existing.push(manifest.clone());
+            }
+            let _ = self.remove_expired(existing, draft.unreadable.clone(), &keep);
+        }
+        let base = Base {
+            id: manifest.id.clone(),
+            ids,
+            blobs: draft.all,
+            unreadable: draft.unreadable,
+        };
+        Ok((manifest, base))
     }
 
     /// Readable checkpoints, oldest first, and the IDs of unreadable ones.
@@ -681,16 +857,18 @@ impl CheckpointService {
                 return Ok(Some(NotProtected::ProjectLimit));
             }
             while draft.all.full_copy_size + size > self.limits.max_project {
-                let oldest = draft
-                    .existing
+                self.load_existing(draft)?;
+                let keep = draft.keep;
+                let existing = draft.existing.get_or_insert_with(Vec::new);
+                let oldest = existing
                     .iter()
-                    .position(|manifest| !draft.keep.contains(&manifest.id));
-                let Some(oldest) = oldest.filter(|_| draft.may_sweep) else {
+                    .position(|manifest| !keep.contains(&manifest.id));
+                let Some(oldest) = oldest.filter(|_| draft.unreadable.is_empty()) else {
                     return Ok(Some(NotProtected::ProjectLimit));
                 };
-                fs::remove_file(self.manifest_path(&draft.existing[oldest].id)?)?;
-                draft.existing.remove(oldest);
-                draft.all = self.blobs_of(&draft.existing, draft.own.clone());
+                fs::remove_file(self.manifest_path(&existing[oldest].id)?)?;
+                existing.remove(oldest);
+                draft.all = self.blobs_of(existing, draft.own.clone());
                 self.sweep(draft)?;
             }
         }
@@ -742,7 +920,7 @@ impl CheckpointService {
     }
 
     fn sweep(&self, draft: &Draft) -> Result<()> {
-        if !draft.may_sweep {
+        if !draft.unreadable.is_empty() {
             return Ok(());
         }
         self.sweep_except(&draft.all)
@@ -768,8 +946,7 @@ impl CheckpointService {
         mut unreadable: Vec<String>,
         keep: &[String],
     ) -> Result<CleanupReport> {
-        let max_age = i64::try_from(self.limits.max_age.as_nanos()).unwrap_or(i64::MAX);
-        let oldest_allowed = now_ns().saturating_sub(max_age);
+        let oldest_allowed = oldest_allowed_ns(&self.limits);
         let mut removed = Vec::new();
         for manifest in &manifests {
             if manifest.started_ns < oldest_allowed && !keep.contains(&manifest.id) {
@@ -781,11 +958,7 @@ impl CheckpointService {
         // The ID contains the time too. Otherwise a damaged manifest would keep
         // private data forever.
         unreadable.retain(|id| {
-            let created_ns = id
-                .split_once('-')
-                .and_then(|(_, ms)| ms.parse::<i64>().ok())
-                .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000));
-            let expired = created_ns < oldest_allowed && !keep.contains(id);
+            let expired = is_expired(id, &self.limits) && !keep.contains(id);
             let is_removed = expired
                 && self
                     .manifest_path(id)
@@ -962,6 +1135,18 @@ pub fn cleanup_all(app_data_dir: &Path, limits: &Limits) -> Vec<(PathBuf, Checkp
         }
     }
     problems
+}
+
+fn oldest_allowed_ns(limits: &Limits) -> i64 {
+    let max_age = i64::try_from(limits.max_age.as_nanos()).unwrap_or(i64::MAX);
+    now_ns().saturating_sub(max_age)
+}
+
+/// Judged by the time in the ID, without reading the manifest.
+fn is_expired(id: &str, limits: &Limits) -> bool {
+    id.split_once('-')
+        .and_then(|(_, ms)| ms.parse::<i64>().ok())
+        .is_some_and(|ms| ms.saturating_mul(1_000_000) < oldest_allowed_ns(limits))
 }
 
 fn changed_just_now(stamp: &Stamp) -> bool {

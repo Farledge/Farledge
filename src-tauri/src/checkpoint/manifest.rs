@@ -235,6 +235,10 @@ pub struct Manifest {
     pub root: RelPath,
     /// When the scan started.
     pub started_ns: i64,
+    /// Set when only changes were looked at: the start of the last full scan.
+    /// Entries carried over from then are no more certain than they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_ns: Option<i64>,
     #[serde(default)]
     pub origin: Origin,
     /// Sorted by path, so parents come before their contents.
@@ -250,7 +254,8 @@ impl Manifest {
     /// again without its timestamps moving, so its stamp proves nothing.
     pub fn may_be_stale(&self, stamp: &Stamp) -> bool {
         let latest = stamp.changed_ns.unwrap_or(i64::MIN).max(stamp.modified_ns);
-        latest >= self.started_ns.saturating_sub(TIMESTAMP_SLACK_NS)
+        let scanned_ns = self.scanned_ns.unwrap_or(self.started_ns);
+        latest >= scanned_ns.saturating_sub(TIMESTAMP_SLACK_NS)
     }
 
     pub fn saved_files(&self) -> impl Iterator<Item = (&Entry, &Stamp, &SavedFile)> {

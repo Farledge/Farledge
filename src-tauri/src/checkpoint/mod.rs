@@ -2,6 +2,7 @@
 //! See `docs/checkpoints.md`.
 
 mod control;
+mod follow;
 mod manifest;
 mod platform;
 mod restore;
@@ -11,6 +12,7 @@ mod settings;
 mod store;
 
 pub use control::{Control, Phase, Progress};
+pub use follow::Follower;
 pub use manifest::{
     Entry, EntryKind, Manifest, NotProtected, Origin, Protection, RelPath, SavedFile, SkipReason,
     Skipped, Stamp,

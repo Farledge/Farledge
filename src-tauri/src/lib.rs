@@ -112,6 +112,9 @@ pub fn run() {
                 }
                 if let Some(state) = window.try_state::<CheckpointState>() {
                     checkpoints::cleanup_window(&state, &label);
+                    if let Some(watchers) = window.try_state::<WatcherState>() {
+                        checkpoints::stop_unused_followers(&state, &watchers);
+                    }
                 }
                 if let Some(state) = window.try_state::<MediaRootsState>() {
                     media::cleanup_window_media_roots(&state, &label);

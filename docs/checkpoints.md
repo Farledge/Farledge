@@ -1,6 +1,6 @@
 # Checkpoints and Restore
 
-Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, the UI in `src/plugins/checkpoints/`, and the comparison in `src/plugins/compare/`. Checkpoints are only made when the user asks for one, or before a restore. Following changes, reading from Git and clones are planned, see [Plan](#plan).
+Status: **the store, restore, settings and a first UI are implemented.** The Rust core is in `src-tauri/src/checkpoint/`, its commands in `src-tauri/src/commands/checkpoints.rs`, the UI in `src/plugins/checkpoints/`, and the comparison in `src/plugins/compare/`. Checkpoints are only made when the user asks for one, or before a restore. While a project is open, later checkpoints look only at what changed. Reading from Git and clones are planned, see [Plan](#plan).
 
 ## Why
 
@@ -150,7 +150,7 @@ The manifest is written last, to a temporary file and then renamed. **A checkpoi
 
 ## Creating a checkpoint
 
-This is how every checkpoint works today. Once changes are followed, it is only the first step, see [Following changes](#following-changes).
+This is the first checkpoint after a project is opened. Later ones look only at what changed, see [Following changes](#following-changes).
 
 1. Scan the project.
 2. Reuse the previous blob when all recorded times, the size and the file ID match. Files modified around the time of the previous checkpoint are saved again, because their timestamps cannot be trusted.
@@ -161,18 +161,23 @@ A checkpoint is not a single frozen moment: a file changed during the scan may b
 
 ### Following changes
 
-Planned. With an agent, a checkpoint is needed before every message, and a full scan each time would be too slow in large projects. Instead:
+With an agent, a checkpoint is needed before every message, and a full scan each time would be too slow in large projects. Instead:
 
 1. **Start following, then scan once** for a complete first checkpoint. In this order, changes made during the scan are not missed.
-2. **Collect the paths that change** while the project is open. Farledge also adds the files it saves itself, and paths the agent names in its tool calls.
-3. **When the agent finishes**, check and save only those paths. This is also the starting point for the next message.
-4. **When the user sends a message**, check and save only what changed since then. If nothing did, use the same checkpoint again.
+2. **Collect the paths that change** while the project is open.
+3. **When the agent finishes** (planned), check and save only those paths. This is also the starting point for the next message.
+4. **When the user sends a message** (planned), check and save only what changed since then. If nothing did, use the same checkpoint again.
+
+The code is in `follow.rs`, and `rescan` in `scan.rs`. Following starts with the first checkpoint and ends when no window has the project open. **Save checkpoint** already uses it. The checkpoint before a restore and the list of changes still scan everything.
 
 Each checkpoint still has a complete manifest: unchanged entries are taken from the previous one. Restore, compare and cleanup therefore work as before.
 
 - An event only says where to look. What happened is read from the disk, as in a scan. For a folder that was added or moved, scan that folder.
-- Events arrive with a delay, so wait briefly for them before saving. This cannot rule out that a change made by another program in the last moment is missed. It is then found with its next event or the next scan.
+- Events arrive with a delay, so wait until there were none for 0.1 seconds, and at most 1 second, before saving. This cannot rule out that a change made by another program in the last moment is missed. It is then found with its next event or the next scan.
 - Following needs its own list of folders. It uses the rules in [What gets skipped](#what-gets-skipped), not the ignore list of the existing watcher, or changes in `dist` would be missed without notice.
+- On Linux, writes through mapped memory are only noticed when the file is closed.
+- On Linux, following uses at most half of the watches the system allows, because other programs need them too.
+- Such a manifest records when the last full scan was. Timestamps are trusted only for files older than that.
 
 **Scan again**, comparing metadata and saving only what differs:
 
@@ -182,8 +187,18 @@ Each checkpoint still has a complete manifest: unchanged entries are taken from 
 | The system reports lost events | Everything |
 | Some folders cannot be followed, for example because Linux has run out of watches | Only those folders, before and after each task |
 | The drive reports no changes, as some network drives do | Everything, before and after each task |
+| Windows, for now: `notify` 8 does not tell when events were lost. Version 9 does, but needs Rust 1.91 | Everything, before and after each task |
+| Folders to skip were changed in the settings, or the project folder was replaced | Everything |
 
-In the last two cases say why saving takes longer.
+When saving takes longer because of the drive or the system, say why (planned).
+
+Measured on Linux with one small file changed and about 20 older checkpoints, including the 0.1 seconds of waiting:
+
+| Files in the project | First checkpoint | Full scan | Only changes |
+|---|---|---|---|
+| 1,000 | 0.3 s | 0.14 s | 0.13 s |
+| 10,000 | 2.4 s | 1.5 s | 0.24 s |
+| 50,000 | 14 s | 7.9 s | 0.75 s |
 
 When Farledge launches the agent, **it sends the message only after the checkpoint finishes**, unless the user chooses to continue without one. Normally this takes only a moment; the first time, show the progress. Farledge cannot enforce this for agents started in a terminal, so the UI offers **Save checkpoint** there.
 
@@ -350,7 +365,7 @@ Clone tests need a filesystem that supports cloning. Where it is missing they mu
 1. **Store** (done): the trait, `copy-v1`, manifests, create, cleanup.
 2. **Restore** (done): streaming replace, recovery, conflict checks, trash on macOS.
 3. **Progress, cancelling and startup cleanup** (done).
-4. **Following changes**: save only what changed. Needed before the agent UI, and helps in every project.
+4. **Following changes** (done; tested on Linux, not yet on macOS; Windows still scans): save only what changed.
 5. **Reading from Git**: `git-v1`. First a small test of how much `gix` adds to the app, and whether it recognizes LFS and converted files.
 6. **Clone**: `clone-v1` on macOS, then Linux.
 7. **UI** (first version done): Save checkpoint, protection summary, What changed, Restore, settings. Still missing: asking before an agent starts in a folder that is not protected.
