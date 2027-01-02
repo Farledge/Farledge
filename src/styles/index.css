@@ -464,6 +464,26 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* Comparing rendered documents                                        */
+/* ------------------------------------------------------------------ */
+
+.compare-pane .markdown-body {
+  padding: 24px 32px 64px;
+}
+.compare-pane .compare-changed {
+  --compare-color: var(--color-success);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--compare-color) 11%, transparent);
+  box-shadow: -3px 0 0 var(--compare-color);
+}
+.compare-pane[data-side="before"] .compare-changed {
+  --compare-color: var(--color-danger);
+}
+.compare-pane .compare-changed[data-current="true"] {
+  background: color-mix(in srgb, var(--compare-color) 24%, transparent);
+}
+
+/* ------------------------------------------------------------------ */
 /* Integrated terminal (@xterm/xterm)                                  */
 /* ------------------------------------------------------------------ */
 

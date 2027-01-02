@@ -1,31 +1,14 @@
-import {
-  isValidElement,
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent,
-  type ReactNode,
-  type ComponentProps,
-} from 'react'
-import ReactMarkdown, { type Components } from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import rehypeKatex from 'rehype-katex'
-import 'katex/dist/katex.min.css'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FileWarning, ListTree, LoaderCircle, MessageSquarePlus, X } from 'lucide-react'
 import type { ViewerProps } from '../../core/services/fileHandlers'
-import { openExternalUrl, readTextFile } from '../../core/ipc/fs'
+import { readTextFile } from '../../core/ipc/fs'
 import { FileNotice } from '../shared/FileNotice'
 import { shortcutLabel } from '../../lib/format'
 import { formatFileRef } from '../../lib/contextFormat'
 import { CopyRefButton } from '../../components/CopyRefButton'
 import { usePaneId } from '../../components/PaneContext'
 import { useLiveDraft } from '../shared/useLiveDraft'
-import { MermaidBlock } from './MermaidBlock'
+import { MarkdownContent, type RehypePlugins } from './MarkdownContent'
 import {
   extractToc,
   findActiveHeadingId,
@@ -40,7 +23,7 @@ const CodeEditor = lazy(() =>
 )
 
 const TOC_OPEN_KEY = 'farledge.markdown.tocOpen'
-const MERMAID_LANG_RE = /(?:^|\s)language-mermaid(?:\s|$)/
+const REHYPE_PLUGINS: RehypePlugins = [rehypeHeadingIds]
 
 function readStoredTocOpen(): boolean {
   try {
@@ -48,20 +31,6 @@ function readStoredTocOpen(): boolean {
   } catch {
     return false
   }
-}
-
-function extractMermaidCode(children: ReactNode): string | null {
-  if (!isValidElement<{ className?: string; children?: ReactNode }>(children)) {
-    return null
-  }
-  const className = children.props.className ?? ''
-  if (!MERMAID_LANG_RE.test(className)) return null
-  const raw = children.props.children
-  if (typeof raw === 'string') return raw.replace(/\n$/, '')
-  if (Array.isArray(raw) && raw.every((part) => typeof part === 'string')) {
-    return raw.join('').replace(/\n$/, '')
-  }
-  return null
 }
 
 function findScopedElementById(container: HTMLElement | null, id: string): HTMLElement | null {
@@ -207,51 +176,6 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
     }
   }, [isEditing, loading, notice, error, toc, tocOpen])
 
-  const components = useMemo<Components>(
-    () => ({
-      a({ href, children }) {
-        const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
-          event.preventDefault()
-          if (!href) return
-          if (href.startsWith('#')) {
-            let decoded = href.slice(1)
-            try {
-              decoded = decodeURIComponent(decoded)
-            } catch {
-              // keep raw fragment if malformed percent encoding
-            }
-            scrollToTarget(decoded)
-            return
-          }
-          if (/^(https?:|mailto:)/i.test(href)) {
-            void openExternalUrl(href).catch((reason) => console.error(reason))
-          }
-        }
-        return (
-          <a href={href} onClick={handleClick} title={href}>
-            {children}
-          </a>
-        )
-      },
-      pre({ children }) {
-        const mermaidCode = extractMermaidCode(children)
-        if (mermaidCode !== null) {
-          return <MermaidBlock code={mermaidCode} />
-        }
-        return <pre>{children}</pre>
-      },
-    }),
-    [scrollToTarget],
-  )
-
-  const rehypePlugins = useMemo(
-    (): NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']> => [
-      rehypeHeadingIds,
-      [rehypeKatex, { throwOnError: false, strict: false, errorColor: '#f07178' }],
-    ],
-    [],
-  )
-
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-xs text-muted">
@@ -371,13 +295,11 @@ export function MarkdownViewer({ ctx, tab }: ViewerProps) {
                     </pre>
                   </details>
                 )}
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkMath]}
-                  rehypePlugins={rehypePlugins}
-                  components={components}
-                >
-                  {markdownBody}
-                </ReactMarkdown>
+                <MarkdownContent
+                  body={markdownBody}
+                  rehypePlugins={REHYPE_PLUGINS}
+                  onAnchor={scrollToTarget}
+                />
               </article>
             </div>
           </div>

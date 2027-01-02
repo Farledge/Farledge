@@ -19,6 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::blocking;
+use super::checkpoints::{stop_unused_followers, CheckpointState};
 use super::fs::is_temp_file_name;
 
 pub const FS_CHANGED_EVENT: &str = "farledge://fs-changed";
@@ -103,6 +104,24 @@ impl Default for WatcherState {
 }
 
 impl WatcherState {
+    /// The projects open in any window.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether any window has this project open. `root` must be canonical.
+    pub fn is_watched(&self, root: &Path) -> bool {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(root)
+    }
+
     fn stop_handle(mut handle: WatchHandle) {
         handle.stop.store(true, Ordering::SeqCst);
         // The worker owns the watcher and drops it on the way out.
@@ -681,7 +700,10 @@ pub async fn watch_project(
 #[tauri::command]
 pub async fn unwatch_project(window: tauri::WebviewWindow, root: String) -> Result<(), String> {
     blocking(move || {
-        unwatch_project_impl(&window.state::<WatcherState>(), &root, window.label())
+        let watchers = window.state::<WatcherState>();
+        let result = unwatch_project_impl(&watchers, &root, window.label());
+        stop_unused_followers(&window.state::<CheckpointState>(), &watchers);
+        result
     })
     .await
 }

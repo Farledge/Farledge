@@ -1,6 +1,10 @@
+pub mod checkpoint;
 mod commands;
+pub mod history;
 pub mod ipc_control;
 
+use commands::checkpoints::{self, CheckpointState};
+use commands::history::{self as history_commands, HistoryState};
 use commands::media::{self, MediaRootsState};
 use commands::pty::{self, PtyState};
 use commands::session::SessionState;
@@ -15,6 +19,8 @@ pub fn run() {
         .manage(WatcherState::default())
         .manage(PtyState::default())
         .manage(MediaRootsState::default())
+        .manage(CheckpointState::default())
+        .manage(HistoryState::default())
         .manage(ipc_control::ControlState::default())
         .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
             media::handle_media_request(ctx.app_handle(), request, responder);
@@ -63,10 +69,52 @@ pub fn run() {
             commands::session::session_rename_workspace,
             commands::session::session_remove_workspace,
             commands::session::session_open_workspace_in_new_window,
+            commands::checkpoints::checkpoint_settings,
+            commands::checkpoints::checkpoint_save_settings,
+            commands::checkpoints::checkpoint_overview,
+            commands::checkpoints::checkpoint_set_enabled,
+            commands::checkpoints::checkpoint_skip_folder,
+            commands::checkpoints::checkpoint_unskip_folder,
+            commands::checkpoints::checkpoint_create,
+            commands::checkpoints::checkpoint_cancel,
+            commands::checkpoints::checkpoint_changes,
+            commands::checkpoints::checkpoint_recovery,
+            commands::checkpoints::checkpoint_compare,
+            commands::checkpoints::checkpoint_open_version,
+            commands::checkpoints::checkpoint_restore,
+            commands::checkpoints::checkpoint_dismiss_restore,
+            commands::checkpoints::checkpoint_clear,
+            commands::history::history_settings,
+            commands::history::history_save_settings,
+            commands::history::history_data_folder,
+            commands::history::history_check_folder,
+            commands::history::history_change_folder,
+            commands::history::history_overview,
+            commands::history::history_set_on,
+            commands::history::history_preview,
+            commands::history::history_save,
+            commands::history::history_remove,
+            commands::history::history_delete,
+            commands::history::history_version,
+            commands::history::history_plan,
+            commands::history::history_restore,
+            commands::history::history_dismiss_restore,
+            commands::history::history_compare,
+            commands::history::history_open_version,
             ipc_control::control_reply,
         ])
         .setup(|app| {
             let session_dir = app.path().app_data_dir().ok();
+            if let Some(data_dir) = session_dir.clone() {
+                // Saved file versions can hold private data, so they must also
+                // expire for projects that are never opened again.
+                std::thread::spawn(move || {
+                    let limits = checkpoint::Settings::load(&data_dir).limits();
+                    for (dir, err) in checkpoint::cleanup_all(&data_dir, &limits) {
+                        eprintln!("[farledge] checkpoint cleanup in {}: {err}", dir.display());
+                    }
+                });
+            }
             app.manage(SessionState::load(session_dir));
             if let Err(err) = ipc_control::start_control_server(app.handle().clone()) {
                 eprintln!("[farledge] local control server unavailable: {err}");
@@ -81,6 +129,15 @@ pub fn run() {
                 }
                 if let Some(state) = window.try_state::<PtyState>() {
                     pty::cleanup_window_ptys(&state, &label);
+                }
+                if let Some(state) = window.try_state::<CheckpointState>() {
+                    checkpoints::cleanup_window(&state, &label);
+                    if let Some(watchers) = window.try_state::<WatcherState>() {
+                        checkpoints::stop_unused_followers(&state, &watchers);
+                    }
+                }
+                if let Some(state) = window.try_state::<HistoryState>() {
+                    history_commands::cleanup_window(&state, &label);
                 }
                 if let Some(state) = window.try_state::<MediaRootsState>() {
                     media::cleanup_window_media_roots(&state, &label);
