@@ -1,21 +1,20 @@
 import type { ReactNode, Ref } from 'react'
 import type { FileVersion } from '../../core/ipc/checkpoints'
-import { formatDate } from '../../lib/format'
 import { describeVersion } from './versions'
 
 export type Side = 'before' | 'after'
 
 /** Names both sides. Shared by every view, so switching does not move them. */
-export function SideLabels({ createdMs }: { createdMs: number | null }) {
+export function SideLabels({ before, after }: { before: string; after: string }) {
   return (
     <div className="grid shrink-0 grid-cols-2 border-b border-border bg-panel/30 text-[10.5px] font-medium text-muted">
       <div className="flex min-w-0 items-center gap-1.5 border-r border-border px-4 py-1">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger/80" />
-        <span className="truncate">Checkpoint · {formatDate(createdMs)}</span>
+        <span className="truncate">{before}</span>
       </div>
       <div className="flex min-w-0 items-center gap-1.5 px-4 py-1">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success/80" />
-        Now
+        <span className="truncate">{after}</span>
       </div>
     </div>
   )

@@ -1,23 +1,48 @@
 //! The project history for the webview.
 
+use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
 
 // Running operations are cancelled with `checkpoint_cancel` as well.
-use super::checkpoints::{blocking, data_dir, shown, Failure, Operation, Reply};
+use super::checkpoints::{
+    blocking, current_version, data_dir, shown, version_of, Comparison, Failure, Operation,
+    Problem, RecoveryChoice, Reply, RestoreResult, Version as FileVersion,
+};
 use super::fs::canonical_root;
-use crate::checkpoint::Progress;
+use crate::checkpoint::{Change, Progress, RelPath};
 use crate::history::{
-    has_ignore_file, uses_git, Excluded, History, HistoryError, HistorySettings, Keep, NotIncluded,
-    Reason, Version,
+    has_ignore_file, uses_git, Blocked, Content, Excluded, History, HistoryError, HistorySettings,
+    Keep, NotIncluded, Outcome, Plan, Reason, Recovery, Version,
 };
 
 const CHANGED_EVENT: &str = "farledge://history-changed";
 /// Enough to look through. The total is always shown.
 const MAX_LISTED: usize = 500;
+
+/// The list each window shows for each project. Plans stay on this side, so
+/// what is put back is exactly what was listed.
+#[derive(Default)]
+pub struct HistoryState {
+    plans: Mutex<HashMap<(String, PathBuf), (u64, Plan)>>,
+}
+
+impl HistoryState {
+    fn plans(&self) -> MutexGuard<'_, HashMap<(String, PathBuf), (u64, Plan)>> {
+        self.plans.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+pub fn cleanup_window(state: &HistoryState, label: &str) {
+    state.plans().retain(|(window, _), _| window != label);
+}
 
 impl From<HistoryError> for Failure {
     fn from(err: HistoryError) -> Self {
@@ -28,6 +53,9 @@ impl From<HistoryError> for Failure {
             HistoryError::NotFound => "notFound",
             HistoryError::NoSpace => "noSpace",
             HistoryError::Damaged(_) => "damaged",
+            HistoryError::RestorePending => "restorePending",
+            HistoryError::Changed(_) => "changed",
+            HistoryError::CannotSave(_) => "cannotUndo",
             HistoryError::Io(_) => "io",
         };
         Self::new(code, err.to_string())
@@ -137,6 +165,9 @@ pub struct HistoryOverview {
     not_included: Option<NotIncludedList>,
     /// Why the versions cannot be read.
     problem: Option<String>,
+    /// Farledge stopped while putting files back.
+    restore_interrupted: bool,
+    has_trash: bool,
 }
 
 #[derive(Serialize)]
@@ -146,6 +177,66 @@ pub struct SaveResult {
     is_new: bool,
     /// As of now, also when no version was needed.
     not_included: NotIncludedList,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepView {
+    path: String,
+    change: Change,
+    /// Always false: the history has no folders.
+    is_directory: bool,
+    changed_later: bool,
+}
+
+#[derive(Serialize)]
+pub struct BlockedView {
+    path: String,
+    reason: BlockedReason,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum BlockedReason {
+    NotIncluded(Excluded),
+    Other(&'static str),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionChangesView {
+    previous: Option<String>,
+    steps: Vec<StepView>,
+    blocked: Vec<BlockedView>,
+    file_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanView {
+    /// Refers to this list when carrying it out.
+    token: u64,
+    /// Where the files are taken from.
+    version: String,
+    is_recovery: bool,
+    steps: Vec<StepView>,
+    blocked: Vec<BlockedView>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PlanTarget {
+    /// Everything as it was in a version.
+    Return {
+        id: String,
+    },
+    /// Without what a version changed.
+    Undo {
+        id: String,
+    },
+    Recovery {
+        choice: RecoveryChoice,
+    },
 }
 
 #[derive(Serialize)]
@@ -218,6 +309,8 @@ fn overview(history: &History) -> HistoryOverview {
         used_bytes: history.used_space(),
         not_included,
         problem,
+        restore_interrupted: history.has_pending_restore(),
+        has_trash: cfg!(target_os = "macos"),
     }
 }
 
@@ -309,6 +402,253 @@ pub async fn history_delete(window: WebviewWindow, root: String) -> Reply<()> {
     .await
 }
 
+/// What a version changed.
+#[tauri::command]
+pub async fn history_version(
+    app: AppHandle,
+    root: String,
+    id: String,
+) -> Reply<VersionChangesView> {
+    blocking(move || {
+        let found = open(&app, &root)?.changes(&id)?;
+        Ok(VersionChangesView {
+            previous: found.previous,
+            steps: found
+                .changes
+                .iter()
+                .map(|item| StepView {
+                    path: shown(&item.path),
+                    change: item.change,
+                    is_directory: false,
+                    changed_later: false,
+                })
+                .collect(),
+            blocked: found
+                .not_included
+                .iter()
+                .map(|(path, reason)| BlockedView {
+                    path: shown(path),
+                    reason: BlockedReason::NotIncluded(*reason),
+                })
+                .collect(),
+            file_count: found.file_count,
+        })
+    })
+    .await
+}
+
+/// List what would be put back. Nothing is changed.
+#[tauri::command]
+pub async fn history_plan(
+    window: WebviewWindow,
+    root: String,
+    target: PlanTarget,
+    operation: String,
+    progress: Channel<Progress>,
+) -> Reply<PlanView> {
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    blocking(move || {
+        let app = window.app_handle();
+        let (_operation, control) = Operation::start(app, operation, progress);
+        let history = open(app, &root)?.with_control(control);
+        let plan = match target {
+            PlanTarget::Return { id } => history.plan_return(&id)?,
+            PlanTarget::Undo { id } => history.plan_undo(&id)?,
+            PlanTarget::Recovery { choice } => history.plan_recovery(match choice {
+                RecoveryChoice::Finish => Recovery::Finish,
+                RecoveryChoice::Undo => Recovery::Undo,
+            })?,
+        };
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let view = PlanView {
+            token,
+            version: plan.version.clone(),
+            is_recovery: plan.is_recovery,
+            steps: plan
+                .steps
+                .iter()
+                .map(|step| StepView {
+                    path: shown(&step.path),
+                    change: step.change(),
+                    is_directory: false,
+                    changed_later: step.changed_later,
+                })
+                .collect(),
+            blocked: plan
+                .blocked
+                .iter()
+                .map(|(path, reason)| BlockedView {
+                    path: shown(path),
+                    reason: match reason {
+                        Blocked::NotIncluded(reason) => BlockedReason::NotIncluded(*reason),
+                        Blocked::Replaced => BlockedReason::Other("replaced"),
+                        Blocked::Unreadable => BlockedReason::Other("unreadable"),
+                        Blocked::Unsupported => BlockedReason::Other("unsupported"),
+                    },
+                })
+                .collect(),
+        };
+        let key = (window.label().to_string(), history.root().to_path_buf());
+        let state = window.state::<HistoryState>();
+        state.plans().insert(key, (token, plan));
+        Ok(view)
+    })
+    .await
+}
+
+/// Carry out the list with this token, or only the steps with these numbers.
+#[tauri::command]
+pub async fn history_restore(
+    window: WebviewWindow,
+    root: String,
+    token: u64,
+    steps: Option<Vec<usize>>,
+    operation: String,
+    progress: Channel<Progress>,
+) -> Reply<RestoreResult> {
+    blocking(move || {
+        let app = window.app_handle();
+        let (_operation, control) = Operation::start(app, operation, progress);
+        let history = open(app, &root)?.with_control(control);
+        let key = (window.label().to_string(), history.root().to_path_buf());
+        let plan = window
+            .state::<HistoryState>()
+            .plans()
+            .get(&key)
+            .filter(|(shown, _)| *shown == token)
+            .map(|(_, plan)| plan.clone())
+            .and_then(|plan| match &steps {
+                Some(steps) => plan.only(steps),
+                None => Some(plan),
+            })
+            .ok_or_else(|| Failure::new("outdated", "This list is out of date"))?;
+        let report = history.restore(&plan);
+        announce(&window, Some(&root));
+        let report = report?;
+        let mut result = RestoreResult {
+            undo: report.undo,
+            done: 0,
+            left_in_place: Vec::new(),
+            changed: Vec::new(),
+            failed: Vec::new(),
+        };
+        for (path, outcome) in report.outcomes {
+            let problem = |message| Problem {
+                path: shown(&path),
+                message,
+            };
+            match outcome {
+                Outcome::Done => result.done += 1,
+                Outcome::LeftInPlace => result.left_in_place.push(problem(None)),
+                Outcome::Changed => result.changed.push(problem(None)),
+                Outcome::Failed(message) => result.failed.push(problem(Some(message))),
+            }
+        }
+        Ok(result)
+    })
+    .await
+}
+
+/// Leave the project as an interrupted restore left it.
+#[tauri::command]
+pub async fn history_dismiss_restore(window: WebviewWindow, root: String) -> Reply<()> {
+    blocking(move || {
+        open(window.app_handle(), &root)?.dismiss_pending_restore()?;
+        announce(&window, Some(&root));
+        Ok(())
+    })
+    .await
+}
+
+/// A listed file in two versions. Without `after`, the second one is the
+/// current file.
+#[tauri::command]
+pub async fn history_compare(
+    app: AppHandle,
+    root: String,
+    before: String,
+    after: Option<String>,
+    path: String,
+) -> Reply<Comparison> {
+    blocking(move || compare(&open(&app, &root)?, &before, after.as_deref(), &path)).await
+}
+
+fn compare(history: &History, before: &str, after: Option<&str>, path: &str) -> Reply<Comparison> {
+    let (then, then_blob, found) = saved_version(history, before, path)?;
+    let (now, is_same) = match after {
+        Some(after) => {
+            let (now, now_blob, _) = saved_version(history, after, path)?;
+            (now, then_blob.is_some() && then_blob == now_blob)
+        }
+        None => {
+            let (now, _) = current_version(history.root(), &found.0)?;
+            (now, history.is_current(before, &found)?)
+        }
+    };
+    Ok(Comparison {
+        before: then,
+        after: now,
+        is_same,
+    })
+}
+
+/// A file in a version, with the ID of its contents and its exact path.
+fn saved_version(
+    history: &History,
+    version: &str,
+    path: &str,
+) -> Reply<(FileVersion, Option<String>, RelPath)> {
+    let relative = RelPath(path.into());
+    if !relative.is_contained() {
+        return Err(HistoryError::NotFound.into());
+    }
+    let files = history.files(version)?;
+    let Some(file) = files.into_iter().find(|file| shown(&file.path) == path) else {
+        let left_out = history.not_included(version)?;
+        let left_out = left_out
+            .iter()
+            .find(|item| relative.0.starts_with(&item.path.0));
+        let view = left_out.map_or(FileVersion::Missing, |item| FileVersion::NotIncluded {
+            reason: item.reason,
+        });
+        return Ok((view, None, relative));
+    };
+    let view = match file.content {
+        Content::Link => FileVersion::Link {
+            target: String::from_utf8_lossy(&history.read(version, &file.path)?).into_owned(),
+        },
+        Content::File { .. } => version_of(&file.path.0, history.size(&file)?, || {
+            history.read(version, &file.path)
+        })?,
+    };
+    Ok((view, Some(file.blob), file.path))
+}
+
+/// Open a file from a version with its default app. `label` tells it apart
+/// from the current one.
+#[tauri::command]
+pub async fn history_open_version(
+    app: AppHandle,
+    root: String,
+    id: String,
+    path: String,
+    label: String,
+) -> Reply<()> {
+    blocking(move || {
+        let history = open(&app, &root)?;
+        let files = history.files(&id)?;
+        let file = files
+            .iter()
+            .find(|file| shown(&file.path) == path && file.content != Content::Link)
+            .ok_or(HistoryError::NotFound)?;
+        let copy = history.copy_for_opening(&id, &file.path, &label)?;
+        app.opener()
+            .open_path(copy.to_string_lossy(), None::<&str>)
+            .map_err(|err| Failure::new("io", format!("Cannot open file: {err}")))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +694,34 @@ mod tests {
         assert!(view.is_on && view.problem.is_some());
         history.delete().unwrap();
         assert!(overview(&history).problem.is_none());
+    }
+
+    #[test]
+    fn compares_versions_with_each_other_and_with_now() {
+        let project = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| fs::write(project.path().join(path), text).unwrap();
+        let history = History::open(data.path(), project.path(), 10).unwrap();
+        write("a.txt", "1");
+        write("large.txt", "larger than the limit");
+        let first = history.save(Reason::Manual, "").unwrap().version.id;
+        write("a.txt", "2");
+        let second = history.save(Reason::Manual, "").unwrap().version.id;
+        write("a.txt", "1");
+
+        let text = |content: &str| FileVersion::Text {
+            size: content.len() as u64,
+            content: content.into(),
+        };
+        let found = compare(&history, &first, Some(&second), "a.txt").unwrap();
+        assert!(found.before == text("1") && found.after == text("2") && !found.is_same);
+        let found = compare(&history, &first, None, "a.txt").unwrap();
+        assert!(found.after == text("1") && found.is_same);
+        let found = compare(&history, &first, None, "large.txt").unwrap();
+        let reason = Excluded::TooLarge;
+        assert_eq!(found.before, FileVersion::NotIncluded { reason });
+        let found = compare(&history, &first, None, "gone.txt").unwrap();
+        assert!(found.before == FileVersion::Missing && found.after == FileVersion::Missing);
+        assert!(compare(&history, &first, None, "../a.txt").is_err());
     }
 }

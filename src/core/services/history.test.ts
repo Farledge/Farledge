@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import * as ipc from '../ipc/history'
-import type { HistoryOverview, HistoryVersion, NotIncludedList } from '../ipc/history'
+import type {
+  HistoryOverview,
+  HistoryPlan,
+  HistoryVersion,
+  NotIncludedList,
+} from '../ipc/history'
 import { confirmAction } from '../dialog'
 import { HistoryService } from './history'
 
@@ -10,14 +15,18 @@ vi.mock('../ipc/history', async (original) => ({
   asHistoryFailure: (await original<typeof ipc>()).asHistoryFailure,
   cancelHistoryOperation: vi.fn(),
   deleteHistory: vi.fn(),
+  dismissHistoryRestore: vi.fn(),
   historyOverview: vi.fn(),
   listenHistoryChanged: vi.fn(),
   loadHistorySettings: vi.fn(),
+  planRestore: vi.fn(),
   previewHistory: vi.fn(),
   removeOldVersions: vi.fn(),
+  restoreFiles: vi.fn(),
   saveHistorySettings: vi.fn(),
   saveVersion: vi.fn(),
   setHistoryOn: vi.fn(),
+  versionChanges: vi.fn(),
 }))
 
 const api = vi.mocked(ipc)
@@ -27,6 +36,8 @@ const MB = 1024 ** 2
 
 const active = new Set<(root: string | null) => void>()
 const closed = new Set<(root: string) => void>()
+const files = new Set<(payload: { root: string; paths: string[] }) => void>()
+const dirty = new Set<string>()
 const workspace = {
   onActiveChange: (listener: (root: string | null) => void) => {
     active.add(listener)
@@ -36,8 +47,15 @@ const workspace = {
     closed.add(listener)
     return () => closed.delete(listener)
   },
+  onChange: (listener: (payload: { root: string; paths: string[] }) => void) => {
+    files.add(listener)
+    return () => files.delete(listener)
+  },
 }
-const tabs = { showNotice: vi.fn() }
+const tabs = {
+  showNotice: vi.fn(),
+  hasDirtyTabsUnder: (path: string) => dirty.has(path),
+}
 
 function version(id: string, savedMs = Date.now()): HistoryVersion {
   return { id, savedMs, reason: 'manual', name: '' }
@@ -56,6 +74,8 @@ function overview(patch: Partial<HistoryOverview> = {}): HistoryOverview {
     usedBytes: 0,
     notIncluded: null,
     problem: null,
+    restoreInterrupted: false,
+    hasTrash: true,
     ...patch,
   }
 }
@@ -67,6 +87,8 @@ beforeEach(async () => {
   vi.resetAllMocks()
   active.clear()
   closed.clear()
+  files.clear()
+  dirty.clear()
   api.listenHistoryChanged.mockImplementation(async (handler) => {
     changed = handler
     return () => undefined
@@ -184,5 +206,91 @@ describe('deleting', () => {
     expect(api.removeOldVersions).toHaveBeenCalledWith(ROOT, null)
     expect(tabs.showNotice).toHaveBeenCalledWith('Deleted 2 versions, freed 3 MB')
     expect(service.getSnapshot().isChoosingOld).toBe(false)
+  })
+})
+
+describe('putting files back', () => {
+  const steps = ['a', 'b'].map((path) => ({
+    path,
+    change: 'edited' as const,
+    isDirectory: false,
+    changedLater: path === 'b',
+  }))
+  const plan: HistoryPlan = { token: 7, version: '1', isRecovery: false, steps, blocked: [] }
+  const done = { undo: '3', done: 1, leftInPlace: [], changed: [], failed: [] }
+  const target = { type: 'undo', id: '2' } as const
+
+  beforeEach(async () => {
+    const versions = [version('3'), version('2'), version('1')]
+    api.historyOverview.mockResolvedValue(overview({ versions }))
+    api.versionChanges.mockResolvedValue({ previous: '1', steps, blocked: [], fileCount: 2 })
+    api.planRestore.mockResolvedValue(plan)
+    api.restoreFiles.mockResolvedValue(done)
+    await service.refresh()
+    await service.open('2')
+    await service.openPlan(target)
+  })
+
+  it('restores only what was chosen, after asking', async () => {
+    expect(await service.restore([1])).toBe(true)
+    expect(confirm.mock.calls[0][0]).toContain('“b” changed again after that')
+    expect(api.restoreFiles.mock.calls[0].slice(0, 3)).toEqual([ROOT, 7, [1]])
+    expect(service.getSnapshot().result).toEqual(done)
+    confirm.mockResolvedValue(false)
+    expect(await service.restore(null)).toBe(false)
+    expect(api.restoreFiles).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not start with unsaved edits in an open tab', async () => {
+    dirty.add(`${ROOT}/a`)
+    expect(await service.restore(null)).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(service.getSnapshot().actionError).toContain('unsaved edits')
+    expect(await service.restore([1])).toBe(true)
+  })
+
+  it('marks the list when files change, except by itself', async () => {
+    await service.restore([0])
+    const change = () => files.forEach((listener) => listener({ root: ROOT, paths: [`${ROOT}/a`] }))
+    change()
+    expect(service.getSnapshot().isOutdated).toBe(false)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000)
+    change()
+    expect(service.getSnapshot().isOutdated).toBe(true)
+    vi.restoreAllMocks()
+  })
+
+  it('goes back step by step', () => {
+    service.back()
+    expect(service.getSnapshot()).toMatchObject({ opened: '2', target: null, plan: null })
+    service.back()
+    expect(service.getSnapshot().opened).toBeNull()
+  })
+
+  it('offers to undo it', async () => {
+    await service.restore(null)
+    await service.openUndo()
+    expect(service.getSnapshot()).toMatchObject({
+      opened: '3',
+      target: { type: 'return', id: '3' },
+      result: null,
+    })
+  })
+
+  it('closes a version that was deleted elsewhere', async () => {
+    api.historyOverview.mockResolvedValue(overview({ versions: [version('3')] }))
+    await service.refresh()
+    expect(service.getSnapshot()).toMatchObject({ opened: null, target: null, plan: null })
+  })
+
+  it('finishes putting files back when the project is closed', async () => {
+    let finish: (value: typeof done) => void = () => undefined
+    api.restoreFiles.mockReturnValue(new Promise((resolve) => (finish = resolve)))
+    const restoring = service.restore(null)
+    await vi.waitFor(() => expect(api.restoreFiles).toHaveBeenCalled())
+    for (const listener of closed) listener(ROOT)
+    expect(api.cancelHistoryOperation).not.toHaveBeenCalled()
+    finish(done)
+    await restoring
   })
 })

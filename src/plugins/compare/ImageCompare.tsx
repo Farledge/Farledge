@@ -44,7 +44,7 @@ function ImagePane({ version, side }: { version: FileVersion; side: Side }) {
         ) : (
           <img
             src={source}
-            alt={side === 'before' ? 'Version in the checkpoint' : 'Current version'}
+            alt={side === 'before' ? 'Earlier version' : 'Later version'}
             draggable={false}
             onLoad={({ currentTarget: image }) =>
               setLoaded({ source, text: `${image.naturalWidth} × ${image.naturalHeight} px` })

@@ -6,18 +6,25 @@ import { basename, formatDate } from '../../lib/format'
 import { joinPath } from '../../lib/path'
 
 export interface CompareTabMeta {
+  /** ID of the checkpoint, or of the version in the history. */
   checkpoint: string
   createdMs: number | null
-  /** As listed by the checkpoint. */
+  /** As listed by the checkpoint or version. */
   path: string
+  /** Set for the history. */
+  history?: {
+    /** The version to compare with, or `null` for the current file. */
+    after: string | null
+    afterMs: number | null
+  }
 }
 
-/** Compare a file in a checkpoint with the current one. */
+/** Compare an earlier version of a file with the current or a later one. */
 export function openCompareTab(ctx: Context, root: string, meta: CompareTabMeta): string {
   const name = basename(meta.path)
   const dot = name.lastIndexOf('.')
   return ctx.tabs.openCustom({
-    id: `compare:${root}:${meta.checkpoint}:${meta.path}`,
+    id: `compare:${root}:${meta.checkpoint}:${meta.history?.after ?? ''}:${meta.path}`,
     root,
     handlerId: 'compare',
     path: joinPath(root, meta.path),

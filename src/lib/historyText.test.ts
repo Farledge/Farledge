@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { HistoryVersion } from '../core/ipc/history'
-import { countOld, excludedReason, keptSince, notIncludedText } from './historyText'
+import {
+  countOld,
+  excludedReason,
+  keptSince,
+  notIncludedText,
+  restoreQuestion,
+} from './historyText'
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = 1000 * DAY
@@ -37,4 +43,21 @@ it('always says whether files are left out', () => {
     'Not all files are included. 1 item can’t be restored.',
   )
   expect(excludedReason('tooLarge', 50 * 1024 ** 2)).toBe('Over 50 MB')
+})
+
+it('says what will happen to the files', () => {
+  const step = (path: string, change: 'added' | 'edited', changedLater = false) => ({
+    path,
+    change,
+    changedLater,
+    isDirectory: false,
+  })
+  const undo = { type: 'undo', id: '1' } as const
+  const question = restoreQuestion(undo, [step('a', 'edited', true), step('b', 'added')], true)
+  expect(question).toContain('Put “a” back the way it was before?')
+  expect(question).toContain('“b” will move to the Trash.')
+  expect(question).toContain('“a” changed again after that.')
+  const noTrash = restoreQuestion(undo, [step('b', 'added', true)], false)
+  expect(noTrash).toContain('“b” stays in the folder')
+  expect(noTrash).not.toContain('changed again')
 })

@@ -154,14 +154,11 @@ pub struct CheckpointService {
     limits: Limits,
     pub(super) settings: ProjectSettings,
     pub(super) control: Control,
-    pub(super) trash: Box<TrashFn>,
+    pub(super) trash: Box<super::put::TrashFn>,
     /// Makes a restore stop as if the app had crashed after this many steps.
     #[cfg(test)]
     pub(super) crash_after: Option<usize>,
 }
-
-/// Returns `None` when there is no trash.
-pub(super) type TrashFn = dyn Fn(&Path) -> Option<std::result::Result<(), String>> + Send + Sync;
 
 enum SaveOutcome {
     Done(Stamp, Protection),
@@ -1062,7 +1059,7 @@ fn remove_copy(path: &Path) -> io::Result<()> {
 }
 
 /// "Report.docx" becomes "Report (label).docx".
-fn name_with_label(path: &Path, label: &str) -> String {
+pub(crate) fn name_with_label(path: &Path, label: &str) -> String {
     let text = |part: Option<&std::ffi::OsStr>| {
         part.map(|part| part.to_string_lossy().into_owned())
             .unwrap_or_default()

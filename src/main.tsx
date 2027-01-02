@@ -59,7 +59,7 @@ async function bootstrap(): Promise<void> {
   await ctx.plugin(historyPlugin)
   if (CHECKPOINTS_ENABLED) await ctx.plugin(checkpointsPlugin)
   await ctx.plugin(diffPlugin)
-  if (CHECKPOINTS_ENABLED) await ctx.plugin(comparePlugin)
+  await ctx.plugin(comparePlugin)
   await ctx.plugin(terminalPlugin)
   await ctx.plugin(markdownPlugin)
   await ctx.plugin(imagePlugin)

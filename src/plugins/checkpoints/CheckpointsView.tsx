@@ -1,12 +1,10 @@
 import { Camera, ChevronRight, CircleSlash, History, LoaderCircle, TriangleAlert } from 'lucide-react'
 import { useCheckpoints, useCordis, useTabs } from '../../core/hooks/useCordis'
-import type { CheckpointSummary, RestoreProblem } from '../../core/ipc/checkpoints'
+import type { CheckpointSummary } from '../../core/ipc/checkpoints'
 import { countOf, restoreSummary } from '../../lib/checkpointText'
 import { formatDate, formatRelativeTime } from '../../lib/format'
 import { ChangesView } from './ChangesView'
-import { Notice, OperationProgress, PrimaryButton, QuietButton } from './parts'
-
-const PROBLEMS_SHOWN = 20
+import { Notice, OperationProgress, PrimaryButton, ProblemList, QuietButton } from './parts'
 
 export function CheckpointsView() {
   const ctx = useCordis()
@@ -211,27 +209,5 @@ function CheckpointRow({
         className="shrink-0 text-faint transition-colors group-hover:text-muted"
       />
     </button>
-  )
-}
-
-function ProblemList({ title, items }: { title: string; items: RestoreProblem[] }) {
-  if (items.length === 0) return null
-  return (
-    <div className="mt-1.5">
-      <div className="text-muted">{title}:</div>
-      <ul className="max-h-40 overflow-y-auto">
-        {items.slice(0, PROBLEMS_SHOWN).map((item) => (
-          <li key={item.path} className="break-words">
-            {item.path}
-            {item.message && <span className="text-muted"> — {item.message}</span>}
-          </li>
-        ))}
-      </ul>
-      {items.length > PROBLEMS_SHOWN && (
-        <div className="text-muted">
-          …and {(items.length - PROBLEMS_SHOWN).toLocaleString()} more
-        </div>
-      )}
-    </div>
   )
 }

@@ -8,6 +8,8 @@ import {
   type Comparison,
 } from '../../core/ipc/checkpoints'
 import { openExternal } from '../../core/ipc/fs'
+import { compareVersions, openHistoryVersion } from '../../core/ipc/history'
+import { formatDate } from '../../lib/format'
 import { isPathWithin } from '../../lib/path'
 import { TextDiff } from '../shared/TextDiff'
 import { ImageCompare } from './ImageCompare'
@@ -76,7 +78,9 @@ function OpenButton(props: { disabled?: boolean; onClick: () => void; children: 
 }
 
 export function CompareViewer({ ctx, tab }: ViewerProps) {
-  const { checkpoint, createdMs, path } = tab.meta as CompareTabMeta
+  const { checkpoint, createdMs, path, history } = tab.meta as CompareTabMeta
+  const isHistory = history !== undefined
+  const laterVersion = history?.after ?? null
   const [comparison, setComparison] = useState<Comparison | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -105,7 +109,10 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    compareWithCheckpoint(tab.root, checkpoint, path)
+    const loading = isHistory
+      ? compareVersions(tab.root, checkpoint, laterVersion, path)
+      : compareWithCheckpoint(tab.root, checkpoint, path)
+    loading
       .then((result) => {
         if (cancelled) return
         setError(null)
@@ -123,7 +130,7 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
     return () => {
       cancelled = true
     }
-  }, [tab.root, checkpoint, path, loadTick])
+  }, [tab.root, checkpoint, path, isHistory, laterVersion, loadTick])
 
   const views = useMemo(
     () => (comparison ? compareViews(comparison, tab.extension) : []),
@@ -131,7 +138,7 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
   )
   const view = chosenView && views.includes(chosenView) ? chosenView : (views[0] ?? null)
   const after = comparison?.after
-  const canOpen = !!after && after.type !== 'missing' && after.type !== 'folder'
+  const canOpen = !laterVersion && !!after && after.type !== 'missing' && after.type !== 'folder'
 
   const openFile = () =>
     ctx.tabs.openFile(tab.root, {
@@ -157,9 +164,24 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
   }
   const openEarlier = () =>
     void openInApp(() =>
-      openCheckpointVersion(tab.root, checkpoint, path, versionLabel(createdMs)),
+      (isHistory ? openHistoryVersion : openCheckpointVersion)(
+        tab.root,
+        checkpoint,
+        path,
+        versionLabel(createdMs),
+      ),
     )
-  const openCurrent = () => void openInApp(() => openExternal(tab.root, tab.path))
+  const openLater = () =>
+    void openInApp(() =>
+      laterVersion
+        ? openHistoryVersion(
+            tab.root,
+            laterVersion,
+            path,
+            versionLabel(history?.afterMs ?? null),
+          )
+        : openExternal(tab.root, tab.path),
+    )
   const canOpenEarlier = !!comparison && isOpenable(comparison.before)
 
   const notice = !comparison
@@ -222,7 +244,7 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
           {view !== null && canOpenEarlier && (
             <button
               type="button"
-              title="Open the version from the checkpoint with its default app, as a read-only copy"
+              title="Open the earlier version with its default app, as a read-only copy"
               disabled={opening}
               onClick={openEarlier}
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-text disabled:text-faint"
@@ -240,16 +262,18 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
           >
             <RefreshCw size={12.5} className={loading ? 'animate-spin' : ''} />
           </button>
-          <button
-            type="button"
-            title={canOpen ? 'Open the current file' : 'There is no current file to open'}
-            aria-label="Open the current file"
-            disabled={!canOpen}
-            onClick={openFile}
-            className="icon-button h-7 w-7 disabled:opacity-40"
-          >
-            <FolderOpen size={13} />
-          </button>
+          {!laterVersion && (
+            <button
+              type="button"
+              title={canOpen ? 'Open the current file' : 'There is no current file to open'}
+              aria-label="Open the current file"
+              disabled={!canOpen}
+              onClick={openFile}
+              className="icon-button h-7 w-7 disabled:opacity-40"
+            >
+              <FolderOpen size={13} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -277,7 +301,12 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
           {notice}
         </div>
       )}
-      {comparison && isSplit && <SideLabels createdMs={createdMs} />}
+      {comparison && isSplit && (
+        <SideLabels
+          before={`${isHistory ? 'Version' : 'Checkpoint'} · ${formatDate(createdMs)}`}
+          after={laterVersion ? `Version · ${formatDate(history?.afterMs)}` : 'Now'}
+        />
+      )}
 
       <div className="min-h-0 flex-1">
         {!comparison ? (
@@ -326,8 +355,8 @@ export function CompareViewer({ ctx, tab }: ViewerProps) {
                 side="after"
                 action={
                   isOpenable(comparison.after) && (
-                    <OpenButton disabled={opening} onClick={openCurrent}>
-                      Open current version
+                    <OpenButton disabled={opening} onClick={openLater}>
+                      {laterVersion ? 'Open later version' : 'Open current version'}
                     </OpenButton>
                   )
                 }

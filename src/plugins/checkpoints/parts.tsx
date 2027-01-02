@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { LoaderCircle, TriangleAlert, X } from 'lucide-react'
+import type { RestoreProblem } from '../../core/ipc/checkpoints'
 import type { RunningOperation } from '../../core/services/checkpoints'
 import { progressFraction, progressText } from '../../lib/checkpointText'
 
@@ -126,6 +127,30 @@ export function OperationProgress({
           style={fraction === null ? undefined : { width: `${fraction * 100}%` }}
         />
       </div>
+    </div>
+  )
+}
+
+const PROBLEMS_SHOWN = 20
+
+export function ProblemList({ title, items }: { title: string; items: RestoreProblem[] }) {
+  if (items.length === 0) return null
+  return (
+    <div className="mt-1.5">
+      <div className="text-muted">{title}:</div>
+      <ul className="max-h-40 overflow-y-auto">
+        {items.slice(0, PROBLEMS_SHOWN).map((item) => (
+          <li key={item.path} className="break-words">
+            {item.path}
+            {item.message && <span className="text-muted"> — {item.message}</span>}
+          </li>
+        ))}
+      </ul>
+      {items.length > PROBLEMS_SHOWN && (
+        <div className="text-muted">
+          …and {(items.length - PROBLEMS_SHOWN).toLocaleString()} more
+        </div>
+      )}
     </div>
   )
 }

@@ -16,10 +16,10 @@ use super::manifest::{
     Entry, EntryKind, Manifest, NotProtected, Origin, Protection, RelPath, SavedFile, Stamp,
 };
 use super::platform;
+use super::put::{has_permissions, look, set_permissions, Now, Permissions, Writer};
 use super::scan::{self, FoundKind};
 use super::service::{write_atomic, CheckpointError, CheckpointService, Result};
 use super::store::hash_file;
-use crate::commands::fs::{replace_contents, temp_path_beside};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -35,20 +35,6 @@ pub enum Action {
     SetPermissions,
     /// It did not exist at the time of the checkpoint.
     MoveToTrash,
-}
-
-/// What is at a path right now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Now {
-    Missing,
-    File(Stamp),
-    Symlink(PathBuf),
-    Directory,
-    /// Something else, or unknown because it cannot be read.
-    Other,
-    /// A parent folder was replaced by something that is not a folder. If that
-    /// is a link, writing here could end up outside the project.
-    ParentReplaced,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,84 +121,8 @@ struct Journal {
     paths: Vec<RelPath>,
 }
 
-fn look(root: &Path, relative: &Path) -> Now {
-    let mut parent = root.to_path_buf();
-    for part in relative.parent().into_iter().flat_map(Path::components) {
-        parent.push(part);
-        match fs::symlink_metadata(&parent) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Now::ParentReplaced,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Now::Missing,
-            Err(_) => return Now::Other,
-        }
-    }
-    let path = root.join(relative);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Now::Missing,
-        Err(_) => return Now::Other,
-    };
-    if meta.is_dir() {
-        Now::Directory
-    } else if meta.is_file() {
-        Stamp::of(&meta).map_or(Now::Other, Now::File)
-    } else if meta.file_type().is_symlink() {
-        fs::read_link(&path).map_or(Now::Other, Now::Symlink)
-    } else {
-        Now::Other
-    }
-}
-
 fn is_inside(path: &Path, folders: &HashSet<&Path>) -> bool {
     path.ancestors().any(|ancestor| folders.contains(ancestor))
-}
-
-fn has_permissions(path: &Path, mode: Option<u32>, readonly: bool) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| match mode {
-        Some(mode) => scan::unix_mode(&meta) == Some(mode),
-        None => meta.permissions().readonly() == readonly,
-    })
-}
-
-/// `path` must not be a symlink.
-fn set_permissions(path: &Path, mode: Option<u32>, readonly: bool) -> io::Result<()> {
-    if has_permissions(path, mode, readonly) {
-        return Ok(());
-    }
-    let mut permissions = fs::symlink_metadata(path)?.permissions();
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(mode);
-        return fs::set_permissions(path, permissions);
-    }
-    permissions.set_readonly(readonly);
-    fs::set_permissions(path, permissions)
-}
-
-/// Let the owner write, so that a read-only file can be replaced.
-fn make_writable(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    let mut permissions = meta.permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(permissions.mode() | 0o200);
-    }
-    #[cfg(not(unix))]
-    permissions.set_readonly(false);
-    fs::set_permissions(path, permissions)
-}
-
-/// Give a finished temporary file its real name, unless that name is taken.
-fn move_to_free_name(temp: &Path, target: &Path) -> io::Result<()> {
-    // Unlike a rename, creating a link never replaces an existing file.
-    match fs::hard_link(temp, target) {
-        Ok(()) => fs::remove_file(temp),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-        // Not every filesystem has hard links.
-        Err(_) if fs::symlink_metadata(target).is_err() => fs::rename(temp, target),
-        Err(err) => Err(err),
-    }
 }
 
 impl CheckpointService {
@@ -518,6 +428,10 @@ impl CheckpointService {
 
     fn run_step(&self, step: &Step, staged: &Path) -> Result<Outcome> {
         let path = self.root.join(&step.path.0);
+        let writer = Writer {
+            root: &self.root,
+            trash: &*self.trash,
+        };
         match &step.action {
             Action::CreateDirectory => fs::create_dir(&path)?,
             Action::SetPermissions if step.expected == Now::Directory => {}
@@ -527,108 +441,32 @@ impl CheckpointService {
                 let _ = fs::remove_file(staged);
                 // Fully verified before anything in the project is touched.
                 self.extract(stamp, saved, staged)?;
-                let result = self.write_file(step, &path, staged);
+                let permissions = Permissions {
+                    mode: step.mode,
+                    readonly: step.readonly,
+                };
+                let result = fs::File::open(staged).and_then(|mut source| {
+                    writer.write_file(&step.path.0, &step.expected, permissions, &mut source)
+                });
                 let _ = fs::remove_file(staged);
-                return result;
+                if !result? {
+                    return Ok(Outcome::Changed);
+                }
             }
-            Action::CreateSymlink { target } => return self.write_symlink(step, &path, &target.0),
-            Action::MoveToTrash => return self.discard(&path),
+            Action::CreateSymlink { target } => {
+                if !writer.write_symlink(&step.path.0, &step.expected, &target.0)? {
+                    return Ok(Outcome::Changed);
+                }
+            }
+            Action::MoveToTrash => {
+                return Ok(match writer.move_to_trash(&step.path.0)? {
+                    Some(Ok(())) => Outcome::Done,
+                    Some(Err(message)) => Outcome::Failed(message),
+                    None => Outcome::LeftInPlace,
+                })
+            }
         }
         Ok(Outcome::Done)
-    }
-
-    fn discard(&self, path: &Path) -> Result<Outcome> {
-        let meta = fs::symlink_metadata(path)?;
-        // A read-only folder cannot be moved to another parent.
-        let unlock = meta.is_dir() && meta.permissions().readonly();
-        if unlock {
-            make_writable(path, &meta)?;
-        }
-        let result = (self.trash)(path);
-        if unlock && !matches!(result, Some(Ok(()))) {
-            fs::set_permissions(path, meta.permissions())?;
-        }
-        Ok(match result {
-            Some(Ok(())) => Outcome::Done,
-            Some(Err(message)) => Outcome::Failed(message),
-            None => Outcome::LeftInPlace,
-        })
-    }
-
-    fn write_file(&self, step: &Step, path: &Path, staged: &Path) -> Result<Outcome> {
-        let mut source = fs::File::open(staged)?;
-        if let Now::File(_) = step.expected {
-            let meta = fs::symlink_metadata(path)?;
-            // Preparing a large file takes time, so look once more.
-            if look(&self.root, &step.path.0) != step.expected {
-                return Ok(Outcome::Changed);
-            }
-            let was_readonly = meta.permissions().readonly();
-            if was_readonly {
-                make_writable(path, &meta)?;
-            }
-            let current = fs::symlink_metadata(path)?;
-            if let Err(err) = replace_contents(path, &current, &mut source) {
-                if was_readonly {
-                    let _ = fs::set_permissions(path, meta.permissions());
-                }
-                return Err(err.into());
-            }
-            set_permissions(path, step.mode, step.readonly)?;
-            return Ok(Outcome::Done);
-        }
-
-        let temp = temp_path_beside(path);
-        let result = (|| {
-            let mut file = platform::create_private_file(&temp)?;
-            io::copy(&mut source, &mut file)?;
-            file.sync_all()?;
-            drop(file);
-            set_permissions(&temp, step.mode, step.readonly)?;
-            self.put_in_place(step, &temp, path)
-        })();
-        self.finish_new_file(&temp, result)
-    }
-
-    fn write_symlink(&self, step: &Step, path: &Path, target: &Path) -> Result<Outcome> {
-        #[cfg(unix)]
-        {
-            let temp = temp_path_beside(path);
-            let result = std::os::unix::fs::symlink(target, &temp)
-                .and_then(|()| self.put_in_place(step, &temp, path));
-            self.finish_new_file(&temp, result)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (step, path, target);
-            Ok(Outcome::Failed("Links cannot be restored here".into()))
-        }
-    }
-
-    /// Returns false when the target is not what was expected any more.
-    fn put_in_place(&self, step: &Step, temp: &Path, path: &Path) -> io::Result<bool> {
-        if look(&self.root, &step.path.0) != step.expected {
-            return Ok(false);
-        }
-        if step.expected != Now::Missing {
-            return fs::rename(temp, path).map(|()| true);
-        }
-        match move_to_free_name(temp, path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn finish_new_file(&self, temp: &Path, result: io::Result<bool>) -> Result<Outcome> {
-        if !matches!(result, Ok(true)) {
-            let _ = fs::remove_file(temp);
-        }
-        Ok(if result? {
-            Outcome::Done
-        } else {
-            Outcome::Changed
-        })
     }
 
     /// `before` was saved after the plan was made. Everything about to be

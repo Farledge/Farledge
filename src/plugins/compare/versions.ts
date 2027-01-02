@@ -1,6 +1,7 @@
 import type { Comparison, FileVersion } from '../../core/ipc/checkpoints'
 import { BLOCKED_REASONS } from '../../lib/checkpointText'
 import { formatBytes } from '../../lib/format'
+import { excludedReason } from '../../lib/historyText'
 
 export type CompareView = 'reading' | 'table' | 'image' | 'text'
 
@@ -71,6 +72,8 @@ export function describeVersion(version: FileVersion, side: 'before' | 'after'):
       return side === 'before' ? 'Did not exist yet' : 'Deleted'
     case 'notSaved':
       return `Not protected. ${BLOCKED_REASONS[version.reason]}.`
+    case 'notIncluded':
+      return `Not in the history. ${excludedReason(version.reason, undefined)}.`
     case 'folder':
       return 'A folder'
     case 'link':

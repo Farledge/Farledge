@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Check, GitBranch, History, LoaderCircle, TriangleAlert } from 'lucide-react'
+import { Check, ChevronRight, GitBranch, History, LoaderCircle, TriangleAlert } from 'lucide-react'
 import { useCordis, useHistory, useTabs } from '../../core/hooks/useCordis'
 import type { HistoryVersion, NotIncludedList } from '../../core/ipc/history'
 import type { HistoryOperation } from '../../core/services/history'
-import { countOf } from '../../lib/checkpointText'
+import { countOf, restoreSummary } from '../../lib/checkpointText'
 import { formatBytes, formatDate, formatRelativeTime } from '../../lib/format'
 import {
   OLD_VERSIONS,
@@ -14,7 +14,14 @@ import {
   versionReason,
   type OldVersions,
 } from '../../lib/historyText'
-import { Notice, OperationProgress, PrimaryButton, QuietButton } from '../checkpoints/parts'
+import {
+  Notice,
+  OperationProgress,
+  PrimaryButton,
+  ProblemList,
+  QuietButton,
+} from '../checkpoints/parts'
+import { PlanView, VersionView } from './VersionView'
 
 const VERSIONS_SHOWN = 200
 const SMALL = 'text-[calc(11.5px*var(--ui-scale,1))] leading-relaxed'
@@ -22,7 +29,8 @@ const LINK = 'font-medium text-accent hover:underline disabled:text-faint disabl
 
 export function HistoryView() {
   const ctx = useCordis()
-  const { root, overview, operation, loadError, actionError, notIncluded } = useHistory()
+  const { root, overview, operation, loadError, actionError, notIncluded, opened, target, result } =
+    useHistory()
 
   // Also notices when the project started using Git.
   useEffect(() => {
@@ -47,16 +55,60 @@ export function HistoryView() {
   const { versions, usesGit, isOn, problem } = overview
   const canSave = isOn && !usesGit
   const hasVersions = versions.length > 0
+  const isList = !opened && !target
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {canSave && !problem && <SaveVersion disabled={operation !== null} />}
+      {isList && canSave && !problem && <SaveVersion disabled={operation !== null} />}
 
       {operation && <Running operation={operation} />}
 
       {actionError && (
         <Notice tone="danger" onDismiss={() => ctx.history.dismissError()}>
           {actionError}
+        </Notice>
+      )}
+      {overview.restoreInterrupted && !operation && target?.type !== 'recovery' && (
+        <Notice
+          tone="warning"
+          actions={
+            <>
+              <QuietButton
+                onClick={() => void ctx.history.openPlan({ type: 'recovery', choice: 'finish' })}
+              >
+                Finish…
+              </QuietButton>
+              <QuietButton
+                onClick={() => void ctx.history.openPlan({ type: 'recovery', choice: 'undo' })}
+              >
+                Undo…
+              </QuietButton>
+              <QuietButton onClick={() => void ctx.history.dismissInterrupted()}>
+                Keep as is…
+              </QuietButton>
+            </>
+          }
+        >
+          Farledge stopped while putting files back, so some may be back and others not.
+        </Notice>
+      )}
+      {result && !operation && (
+        <Notice
+          tone={result.failed.length > 0 || result.changed.length > 0 ? 'warning' : 'neutral'}
+          onDismiss={() => ctx.history.dismissResult()}
+          actions={
+            result.done > 0 && (
+              <QuietButton onClick={() => void ctx.history.openUndo()}>Undo…</QuietButton>
+            )
+          }
+        >
+          {restoreSummary(result)}
+          <ProblemList title="Failed" items={result.failed} />
+          <ProblemList
+            title="Not touched, because they changed in the meantime"
+            items={result.changed}
+          />
+          <ProblemList title="Added later, left in the folder" items={result.leftInPlace} />
         </Notice>
       )}
       {loadError && <Notice tone="danger">This list may be out of date. {loadError}</Notice>}
@@ -69,7 +121,7 @@ export function HistoryView() {
         </Notice>
       )}
 
-      {usesGit && (hasVersions || isOn) && (
+      {isList && usesGit && (hasVersions || isOn) && (
         <Notice
           tone="neutral"
           actions={
@@ -83,7 +135,7 @@ export function HistoryView() {
           {hasVersions && ' The versions below are kept.'}
         </Notice>
       )}
-      {!usesGit && !isOn && hasVersions && (
+      {isList && !usesGit && !isOn && hasVersions && (
         <Notice
           tone="neutral"
           actions={
@@ -99,9 +151,10 @@ export function HistoryView() {
         </Notice>
       )}
 
-      {canSave && hasVersions && notIncluded && <NotIncluded list={notIncluded} />}
+      {isList && canSave && hasVersions && notIncluded && <NotIncluded list={notIncluded} />}
 
-      <div className="min-h-0 flex-1 overflow-y-auto py-1.5">
+      {target ? <PlanView /> : opened ? <VersionView /> : null}
+      <div className={isList ? 'min-h-0 flex-1 overflow-y-auto py-1.5' : 'hidden'}>
         {hasVersions ? (
           <Versions key={root} versions={versions} />
         ) : usesGit ? (
@@ -113,18 +166,24 @@ export function HistoryView() {
         )}
       </div>
 
-      {hasVersions && <Footer />}
+      {isList && hasVersions && <Footer />}
     </div>
   )
 }
 
 function Running({ operation }: { operation: HistoryOperation }) {
   const ctx = useCordis()
-  const canCancel = operation.kind === 'saving' || operation.kind === 'previewing'
+  const canCancel = operation.kind !== 'deleting' && operation.kind !== 'turningOn'
   return (
     <OperationProgress
       operation={operation}
-      label={operation.kind === 'deleting' ? 'Deleting versions' : undefined}
+      label={
+        operation.kind === 'deleting'
+          ? 'Deleting versions'
+          : operation.kind === 'restoring'
+            ? 'Putting files back'
+            : undefined
+      }
       onCancel={canCancel ? () => ctx.history.cancel() : undefined}
     />
   )
@@ -304,6 +363,8 @@ function NotIncluded({ list, isPreview = false }: { list: NotIncludedList; isPre
 }
 
 function Versions({ versions }: { versions: readonly HistoryVersion[] }) {
+  const ctx = useCordis()
+  const { operation } = useHistory()
   const [shown, setShown] = useState(VERSIONS_SHOWN)
   return (
     <>
@@ -311,20 +372,28 @@ function Versions({ versions }: { versions: readonly HistoryVersion[] }) {
         {versions.slice(0, shown).map((version) => {
           const date = formatDate(version.savedMs)
           return (
-            <li key={version.id} className="px-3.5 py-1.5">
-              <div
-                className="truncate text-[calc(12px*var(--ui-scale,1))] font-medium text-text/90"
-                title={version.name || date}
+            <li key={version.id}>
+              <button
+                type="button"
+                disabled={operation !== null}
+                title={`${version.name ? `${version.name} · ` : ''}${date}`}
+                onClick={() => void ctx.history.open(version.id)}
+                className="group mx-1.5 flex w-[calc(100%-12px)] items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors enabled:hover:bg-hover disabled:opacity-60"
               >
-                {version.name || date}
-              </div>
-              <div
-                className="mt-0.5 flex flex-wrap gap-x-2 text-[calc(11px*var(--ui-scale,1))] text-muted"
-                title={date}
-              >
-                <span>{formatRelativeTime(version.savedMs)}</span>
-                <span>{versionReason(version)}</span>
-              </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[calc(12px*var(--ui-scale,1))] font-medium text-text/90">
+                    {version.name || date}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap gap-x-2 text-[calc(11px*var(--ui-scale,1))] text-muted">
+                    <span>{formatRelativeTime(version.savedMs)}</span>
+                    <span>{versionReason(version)}</span>
+                  </div>
+                </div>
+                <ChevronRight
+                  size={13}
+                  className="shrink-0 text-faint transition-colors group-hover:text-muted"
+                />
+              </button>
             </li>
           )
         })}

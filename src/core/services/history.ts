@@ -3,27 +3,42 @@ import {
   asHistoryFailure,
   cancelHistoryOperation,
   deleteHistory,
+  dismissHistoryRestore,
   historyOverview,
   listenHistoryChanged,
   loadHistorySettings,
+  planRestore,
   previewHistory,
   removeOldVersions,
+  restoreFiles,
   saveHistorySettings,
   saveVersion,
   setHistoryOn,
+  versionChanges,
   type HistoryOverview,
+  type HistoryPlan,
   type HistoryProgress,
   type HistorySettings,
   type NotIncludedList,
   type OperationHandle,
+  type PlanTarget,
+  type RestoreResult,
+  type VersionChanges,
 } from '../ipc/history'
 import { confirmAction } from '../dialog'
 import { ProjectBuckets, SnapshotNotifier } from '../store'
 import { countOf } from '../../lib/checkpointText'
 import { formatBytes } from '../../lib/format'
-import { countOld, keptSince, type OldVersions } from '../../lib/historyText'
+import { countOld, keptSince, restoreQuestion, type OldVersions } from '../../lib/historyText'
+import { isPathWithin, joinPath } from '../../lib/path'
 
-export type HistoryOperationKind = 'turningOn' | 'saving' | 'previewing' | 'deleting'
+export type HistoryOperationKind =
+  | 'turningOn'
+  | 'saving'
+  | 'previewing'
+  | 'deleting'
+  | 'comparing'
+  | 'restoring'
 
 export interface HistoryOperation {
   id: string
@@ -43,6 +58,15 @@ export interface ProjectHistory {
   notIncluded: NotIncludedList | null
   /** The choice of old versions to delete is open. */
   isChoosingOld: boolean
+  /** The opened version. */
+  opened: string | null
+  changes: VersionChanges | null
+  /** What the list of files to put back is about, shown above the version. */
+  target: PlanTarget | null
+  plan: HistoryPlan | null
+  /** Files changed after `plan` was made. */
+  isOutdated: boolean
+  result: RestoreResult | null
 }
 
 export interface HistorySnapshot extends ProjectHistory {
@@ -55,6 +79,8 @@ interface Bucket extends ProjectHistory {
   overviewSeq: number
   /** From a save that needed no new version, so newer than the saved list. */
   checked: { version: string; list: NotIncludedList } | null
+  /** File events until then come from putting files back. */
+  ignoreChangesUntil: number
 }
 
 const EMPTY: ProjectHistory = {
@@ -64,7 +90,16 @@ const EMPTY: ProjectHistory = {
   operation: null,
   notIncluded: null,
   isChoosingOld: false,
+  opened: null,
+  changes: null,
+  target: null,
+  plan: null,
+  isOutdated: false,
+  result: null,
 }
+
+/** The watcher reports our own writes a moment after they happen. */
+const OWN_CHANGES_MS = 1500
 
 let operationCount = 0
 
@@ -85,6 +120,7 @@ export class HistoryService extends Service {
     ...EMPTY,
     overviewSeq: 0,
     checked: null,
+    ignoreChangesUntil: 0,
   }))
   private activeRoot: string | null = null
   private settings: HistorySettings | null = null
@@ -108,10 +144,14 @@ export class HistoryService extends Service {
       })
       const offClose = this.host.workspace.onProjectClose((root) => {
         const operation = this.buckets.get(root)?.operation
-        if (operation) void cancelHistoryOperation(operation.id).catch(() => undefined)
+        // Putting files back is better finished than left halfway.
+        if (operation && operation.kind !== 'restoring') void cancelHistoryOperation(operation.id).catch(() => undefined)
         this.buckets.delete(root)
         if (this.activeRoot === root) this.activeRoot = null
         this.publish()
+      })
+      const offFiles = this.host.workspace.onChange(({ root, paths }) => {
+        this.handleFileChanges(root, paths)
       })
       const unlisten = listenHistoryChanged((root) => {
         if (root === null) void this.loadSettings()
@@ -121,6 +161,7 @@ export class HistoryService extends Service {
       return () => {
         offActive()
         offClose()
+        offFiles()
         void unlisten.then((stop) => stop())
         this.buckets.clear()
         this.activeRoot = null
@@ -136,18 +177,23 @@ export class HistoryService extends Service {
 
   private publish(): void {
     const bucket = this.activeRoot ? this.buckets.get(this.activeRoot) : undefined
-    const { overview, loadError, actionError, operation, notIncluded, isChoosingOld } =
-      bucket ?? EMPTY
+    const project = bucket ?? EMPTY
     this.snapshot = {
       root: this.activeRoot,
       settings: this.settings,
       settingsError: this.settingsError,
-      overview,
-      loadError,
-      actionError,
-      operation,
-      notIncluded,
-      isChoosingOld,
+      overview: project.overview,
+      loadError: project.loadError,
+      actionError: project.actionError,
+      operation: project.operation,
+      notIncluded: project.notIncluded,
+      isChoosingOld: project.isChoosingOld,
+      opened: project.opened,
+      changes: project.changes,
+      target: project.target,
+      plan: project.plan,
+      isOutdated: project.isOutdated,
+      result: project.result,
     }
     this.notifier.emit()
   }
@@ -163,6 +209,17 @@ export class HistoryService extends Service {
     const root = this.activeRoot
     const bucket = root ? this.buckets.get(root) : undefined
     return root && bucket ? { root, bucket } : null
+  }
+
+  private handleFileChanges(root: string, paths: string[]): void {
+    const bucket = this.buckets.get(root)
+    if (!bucket?.plan || bucket.isOutdated) return
+    if (bucket.operation?.kind === 'restoring' || Date.now() < bucket.ignoreChangesUntil) return
+    const leftOut = (bucket.notIncluded?.items ?? [])
+      .filter((item) => item.isFolder)
+      .map((item) => joinPath(root, item.path))
+    const isRelevant = paths.some((path) => !leftOut.some((folder) => isPathWithin(path, folder)))
+    if (isRelevant) this.patch(root, bucket, { isOutdated: true })
   }
 
   // ---- loading ------------------------------------------------------------
@@ -183,6 +240,11 @@ export class HistoryService extends Service {
         loadError: null,
         notIncluded: checked ?? overview.notIncluded ?? preview,
       })
+      // It was deleted, maybe in another window.
+      const { opened } = bucket
+      if (opened && !overview.versions.some((item) => item.id === opened)) {
+        this.patch(root, bucket, { opened: null, changes: null, target: null, plan: null })
+      }
     } catch (reason) {
       if (seq === bucket.overviewSeq) {
         this.patch(root, bucket, { loadError: asHistoryFailure(reason).message })
@@ -359,6 +421,149 @@ export class HistoryService extends Service {
     })
     if (deleted) this.patch(root, bucket, { notIncluded: null, checked: null, isChoosingOld: false })
     await this.refresh(root)
+  }
+
+  // ---- versions -----------------------------------------------------------
+
+  /** Show what a version changed. */
+  async open(id: string): Promise<void> {
+    const active = this.active()
+    if (!active || active.bucket.operation) return
+    const { root, bucket } = active
+    this.patch(root, bucket, {
+      opened: id,
+      changes: null,
+      target: null,
+      plan: null,
+      actionError: null,
+    })
+    try {
+      const changes = await versionChanges(root, id)
+      if (bucket.opened === id) this.patch(root, bucket, { changes })
+    } catch (reason) {
+      if (bucket.opened === id) {
+        this.patch(root, bucket, { opened: null, actionError: asHistoryFailure(reason).message })
+      }
+    }
+  }
+
+  /** List what would be put back. */
+  async openPlan(target: PlanTarget): Promise<void> {
+    const active = this.active()
+    if (!active || active.bucket.operation) return
+    this.patch(active.root, active.bucket, { target, plan: null })
+    await this.loadPlan(active.root, active.bucket, target)
+  }
+
+  private async loadPlan(root: string, bucket: Bucket, target: PlanTarget): Promise<void> {
+    this.patch(root, bucket, { isOutdated: false })
+    const plan = await this.run(root, bucket, 'comparing', (handle) =>
+      planRestore(root, target, handle),
+    )
+    if (bucket.target !== target) return
+    if (plan) this.patch(root, bucket, { plan })
+    // Nothing to show after a failure or cancelling the first look.
+    else if (!bucket.plan) this.patch(root, bucket, { target: null })
+  }
+
+  async reloadPlan(): Promise<void> {
+    const active = this.active()
+    if (!active?.bucket.target || active.bucket.operation) return
+    await this.loadPlan(active.root, active.bucket, active.bucket.target)
+  }
+
+  /** Back from a list to the version, and from there to all versions. */
+  back(): void {
+    const active = this.active()
+    if (!active || active.bucket.operation?.kind === 'restoring') return
+    const { root, bucket } = active
+    if (bucket.operation?.kind === 'comparing') this.cancel()
+    this.patch(
+      root,
+      bucket,
+      bucket.target
+        ? { target: null, plan: null, isOutdated: false, actionError: null }
+        : { opened: null, changes: null, actionError: null },
+    )
+  }
+
+  /** Put some files of the shown list back, or all of them. Asks first. */
+  async restore(chosen: number[] | null): Promise<boolean> {
+    const active = this.active()
+    if (!active || active.bucket.operation) return false
+    const { root, bucket } = active
+    const { plan, target } = bucket
+    if (!plan || !target) return false
+    const steps = chosen ? plan.steps.filter((_, index) => chosen.includes(index)) : plan.steps
+
+    // The backend cannot see edits that only exist in an open tab.
+    const unsaved = steps
+      .filter((step) => step.change !== 'permissions')
+      .filter((step) => this.host.tabs.hasDirtyTabsUnder(joinPath(root, step.path), root))
+    if (unsaved.length > 0) {
+      const more = unsaved.length > 1 ? ` and ${countOf(unsaved.length - 1, 'other file')}` : ''
+      this.patch(root, bucket, {
+        actionError: `“${unsaved[0].path}”${more} has unsaved edits. Save or discard them first.`,
+      })
+      return false
+    }
+    const agreed = await confirmAction(
+      restoreQuestion(target, steps, bucket.overview?.hasTrash ?? false),
+      { title: 'Put Files Back', okLabel: 'Put Back' },
+    )
+    if (!agreed || bucket.plan !== plan) return false
+
+    this.patch(root, bucket, { result: null })
+    const result = await this.run(root, bucket, 'restoring', (handle) =>
+      restoreFiles(root, plan.token, chosen, handle),
+    )
+    bucket.ignoreChangesUntil = Date.now() + OWN_CHANGES_MS
+    await this.refresh(root)
+    if (!result) {
+      // Stopping halfway leaves an interrupted one, which the overview offers
+      // to settle.
+      this.patch(root, bucket, { isOutdated: true })
+      return false
+    }
+    this.patch(root, bucket, { result })
+    if (plan.isRecovery) this.patch(root, bucket, { target: null, plan: null })
+    else if (bucket.target) await this.loadPlan(root, bucket, bucket.target)
+    return true
+  }
+
+  /** Show how to go back to right before the last restore. */
+  async openUndo(): Promise<void> {
+    const active = this.active()
+    const undo = active?.bucket.result?.undo
+    if (!active || !undo || active.bucket.operation) return
+    this.patch(active.root, active.bucket, { result: null })
+    await this.open(undo)
+    await this.openPlan({ type: 'return', id: undo })
+  }
+
+  /** Keep the files as the interrupted restore left them. */
+  async dismissInterrupted(): Promise<void> {
+    const active = this.active()
+    if (!active || active.bucket.operation) return
+    const { root, bucket } = active
+    const agreed = await confirmAction(
+      'Keep the files as they are now? Some may be put back and others not. The version saved before stays in the history.',
+      { title: 'Interrupted', okLabel: 'Keep as Is' },
+    )
+    if (!agreed) return
+    let error: string | null = null
+    try {
+      await dismissHistoryRestore(root)
+    } catch (reason) {
+      error = asHistoryFailure(reason).message
+    }
+    await this.refresh(root)
+    this.patch(root, bucket, { actionError: error })
+  }
+
+  dismissResult(): void {
+    const active = this.active()
+    if (active) this.patch(active.root, active.bucket, { result: null })
   }
 
   dismissError(): void {

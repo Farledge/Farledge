@@ -1,6 +1,6 @@
 # Project History
 
-Status: **steps 1 and 2 of the [plan](#plan) are built.** Versions can be saved, listed and deleted, but not opened or restored yet. Agents do not use it yet. History replaces [checkpoints](checkpoints.md), which are turned off.
+Status: **steps 1 to 3 of the [plan](#plan) are built.** Versions can be saved, compared, put back and deleted. Agents do not use it yet, and the data folder cannot be changed yet. History replaces [checkpoints](checkpoints.md), which are turned off.
 
 ## Why
 
@@ -106,20 +106,25 @@ A lower limit applies to new versions only. Saved ones stay.
 
 The user can restore one file, or everything a task changed.
 
-1. Save a version of the current state first, so the undo can be undone.
-2. List what will happen. If a file changed after the task, say so and let the user decide.
+1. List what will happen. If a file changed after the task, say so and let the user decide.
+2. Save a version of the current state, so the undo can be undone. If a file to be replaced cannot be saved, or changed since the list was made, nothing is touched.
 3. Replace the files, and report the result for each.
 
 - **Files that are not in the history are never touched.** A file that is missing from a version because it was ignored or too large does not count as added or deleted.
 - Files added by the task are moved to the system trash, never deleted for good. Where Farledge has no trash support, they are left in place and reported.
-- The rules for writing into the project are the ones in [checkpoints.md](checkpoints.md#restoring): never write through a link, never replace a folder with a file, and recover from an interruption. That code can be reused.
+- The rules for writing into the project are the ones in [checkpoints.md](checkpoints.md#restoring): never write through a link, never replace a folder with a file, and recover from an interruption. Both use the same code (`checkpoint/put.rs`).
+- After an interruption, Farledge offers to finish, undo or keep it as it is. Versions this needs are not deleted.
+- In a project that uses Git, versions can be looked at and opened, but not put back, because nothing may be saved there first.
 
 ## The History view
 
 A sidebar view for the active project:
 
 - **Save version**, and the list of versions, newest first, with time, name and what made it: an agent's task, the user, or an undo.
-- Opening a version shows what changed in it, with **Restore**.
+- Opening a version shows what changed in it since the version before. Clicking a file compares the two.
+- Two ways to put files back, both listing the files first, each of which can also be put back alone:
+  - **Undo these changes…** undoes only what this version changed. Files that changed again later are marked.
+  - **Go back to this version…** returns every file to how it was then.
 - Always visible at the top, not only in the settings:
 
 > **Not all files are included.** 3 files can't be restored. **Show**

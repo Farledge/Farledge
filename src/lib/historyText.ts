@@ -1,4 +1,11 @@
-import type { ExcludedReason, HistoryVersion, NotIncludedList } from '../core/ipc/history'
+import type {
+  ExcludedReason,
+  HistoryBlockedReason,
+  HistoryStep,
+  HistoryVersion,
+  NotIncludedList,
+  PlanTarget,
+} from '../core/ipc/history'
 import { countOf } from './checkpointText'
 import { formatBytes } from './format'
 
@@ -63,4 +70,55 @@ const REASONS: Record<HistoryVersion['reason'], string> = {
 
 export function versionReason(version: HistoryVersion): string {
   return REASONS[version.reason]
+}
+
+export function blockedReason(
+  reason: HistoryBlockedReason,
+  maxFile: number | undefined,
+): string {
+  switch (reason) {
+    case 'replaced':
+      return 'A file is where a folder was, or the other way round'
+    case 'unsupported':
+      return 'Links can’t be recreated on this system'
+    case 'unreadable':
+      return 'The file can’t be read'
+    default:
+      return `Not in the history. ${excludedReason(reason, maxFile)}`
+  }
+}
+
+/** What the user agrees to before files are put back. */
+export function restoreQuestion(
+  target: PlanTarget,
+  steps: readonly HistoryStep[],
+  hasTrash: boolean,
+): string {
+  const added = steps.filter((step) => step.change === 'added')
+  const others = steps.filter((step) => step.change !== 'added')
+  const how = target.type === 'undo' ? 'the way they were before' : 'the way they were then'
+  const howOne = target.type === 'undo' ? 'the way it was before' : 'the way it was then'
+  const lines: string[] = []
+  if (others.length === 1) lines.push(`Put “${others[0].path}” back ${howOne}?`)
+  else if (others.length > 1) lines.push(`Put ${countOf(others.length, 'file')} back ${how}?`)
+  if (added.length > 0) {
+    const what = added.length === 1 ? `“${added[0].path}”` : countOf(added.length, 'added file')
+    if (!hasTrash) {
+      const verb = added.length === 1 ? 'stays' : 'stay'
+      lines.push(`${what} ${verb} in the folder, because Farledge can’t use the trash here yet.`)
+    } else {
+      lines.push(others.length === 0 ? `Move ${what} to the Trash?` : `${what} will move to the Trash.`)
+    }
+  }
+  if (lines.length === 0) lines.push('Nothing needs to change. Mark this as done?')
+  const later = steps.filter((step) => step.changedLater && (hasTrash || step.change !== 'added'))
+  if (later.length === 1) {
+    lines.push(`“${later[0].path}” changed again after that. Those changes are undone too.`)
+  } else if (later.length > 1) {
+    lines.push(
+      `${countOf(later.length, 'file')} changed again after that. Those changes are undone too.`,
+    )
+  }
+  lines.push('The current state is saved as a version first, so you can go back.')
+  return lines.join('\n\n')
 }

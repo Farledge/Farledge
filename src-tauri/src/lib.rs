@@ -4,6 +4,7 @@ pub mod history;
 pub mod ipc_control;
 
 use commands::checkpoints::{self, CheckpointState};
+use commands::history::{self as history_commands, HistoryState};
 use commands::media::{self, MediaRootsState};
 use commands::pty::{self, PtyState};
 use commands::session::SessionState;
@@ -19,6 +20,7 @@ pub fn run() {
         .manage(PtyState::default())
         .manage(MediaRootsState::default())
         .manage(CheckpointState::default())
+        .manage(HistoryState::default())
         .manage(ipc_control::ControlState::default())
         .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
             media::handle_media_request(ctx.app_handle(), request, responder);
@@ -90,6 +92,12 @@ pub fn run() {
             commands::history::history_save,
             commands::history::history_remove,
             commands::history::history_delete,
+            commands::history::history_version,
+            commands::history::history_plan,
+            commands::history::history_restore,
+            commands::history::history_dismiss_restore,
+            commands::history::history_compare,
+            commands::history::history_open_version,
             ipc_control::control_reply,
         ])
         .setup(|app| {
@@ -124,6 +132,9 @@ pub fn run() {
                     if let Some(watchers) = window.try_state::<WatcherState>() {
                         checkpoints::stop_unused_followers(&state, &watchers);
                     }
+                }
+                if let Some(state) = window.try_state::<HistoryState>() {
+                    history_commands::cleanup_window(&state, &label);
                 }
                 if let Some(state) = window.try_state::<MediaRootsState>() {
                     media::cleanup_window_media_roots(&state, &label);

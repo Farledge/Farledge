@@ -16,6 +16,7 @@ use gix::refs::transaction::PreviousValue;
 use serde::{Deserialize, Serialize};
 
 use super::scan::{self, Excluded, Found, NotIncluded};
+use crate::checkpoint::put::TrashFn;
 use crate::checkpoint::{
     platform, project_id, write_atomic, Control, Phase, Progress, RelPath, Stamp,
 };
@@ -48,6 +49,12 @@ pub enum HistoryError {
     /// No such version or file.
     NotFound,
     NoSpace,
+    /// An interrupted undo has to be settled first.
+    RestorePending,
+    /// These files changed since the list was made. Nothing was touched.
+    Changed(Vec<RelPath>),
+    /// The current versions of these could not be saved. Nothing was touched.
+    CannotSave(Vec<RelPath>),
     /// The repository cannot be read.
     Damaged(String),
     Io(io::Error),
@@ -61,6 +68,16 @@ impl fmt::Display for HistoryError {
             Self::UsesGit => write!(f, "This project uses Git"),
             Self::NotFound => write!(f, "Version not found"),
             Self::NoSpace => write!(f, "Not enough free disk space"),
+            Self::RestorePending => write!(f, "An interrupted undo must be settled first"),
+            Self::Changed(_) => write!(f, "Files changed since this list was made"),
+            Self::CannotSave(paths) => write!(
+                f,
+                "Nothing was changed, because the current version of {} could not be saved first",
+                match &paths[..] {
+                    [path] => format!("“{}”", path.0.display()),
+                    _ => format!("{} files", paths.len()),
+                }
+            ),
             Self::Damaged(what) => write!(f, "The history is damaged: {what}"),
             Self::Io(err) => write!(f, "The history could not be used: {err}"),
         }
@@ -171,18 +188,27 @@ pub struct Removed {
 /// What was read for the latest version, so that unchanged files need not be
 /// read again. Without it, everything is read.
 #[derive(Serialize, Deserialize)]
-struct Index {
+pub(super) struct Index {
     version: u32,
     commit: String,
     scanned_ns: i64,
-    files: Vec<Known>,
+    pub(super) files: Vec<Known>,
+}
+
+impl Index {
+    /// A file touched around the last scan can change again without its
+    /// timestamps moving.
+    pub(super) fn is_certain(&self, stamp: &Stamp) -> bool {
+        let latest = stamp.changed_ns.unwrap_or(i64::MIN).max(stamp.modified_ns);
+        latest < self.scanned_ns - TIMESTAMP_SLACK_NS
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Known {
-    path: RelPath,
-    stamp: Stamp,
-    blob: String,
+pub(super) struct Known {
+    pub(super) path: RelPath,
+    pub(super) stamp: Stamp,
+    pub(super) blob: String,
     kind: Kind,
 }
 
@@ -226,6 +252,7 @@ pub struct History {
     pub(super) dir: PathBuf,
     pub(super) max_file: u64,
     pub(super) control: Control,
+    pub(super) trash: Box<TrashFn>,
     /// Makes an operation stop as if the app had crashed at this step.
     #[cfg(test)]
     pub(super) crash_at: Option<&'static str>,
@@ -245,6 +272,7 @@ impl History {
             dir,
             max_file,
             control: Control::default(),
+            trash: Box::new(crate::commands::fs::move_to_trash),
             #[cfg(test)]
             crash_at: None,
         })
@@ -266,6 +294,11 @@ impl History {
             return Err(HistoryError::UsesGit);
         }
         let _lock = self.lock()?;
+        self.save_locked(reason, name).map(|(saved, _)| saved)
+    }
+
+    /// Also returns what was saved of each file.
+    pub(super) fn save_locked(&self, reason: Reason, name: &str) -> Result<(Saved, Vec<Known>)> {
         let repo = self.create_or_open()?;
         if self.unfinished_mark().exists() {
             // After a power cut, objects of the interrupted save may be
@@ -325,20 +358,21 @@ impl History {
         };
         self.crash("branch")?;
         if previous.is_none() || was_read || index.is_none() {
-            self.save_index(Index {
+            self.save_index(&Index {
                 version: INDEX_VERSION,
                 commit: commit.to_string(),
                 scanned_ns,
-                files,
+                files: files.clone(),
             });
         }
         // A cancelled or failed save keeps the mark, and the next one cleans up.
         let _ = fs::remove_file(self.unfinished_mark());
-        Ok(Saved {
+        let saved = Saved {
             version: read_version(&repo, commit)?,
             is_new: previous.is_none(),
             not_included,
-        })
+        };
+        Ok((saved, files))
     }
 
     /// Newest first.
@@ -386,6 +420,12 @@ impl History {
         Ok(std::mem::take(&mut blob.data))
     }
 
+    pub fn size(&self, file: &File) -> Result<u64> {
+        let repo = self.open_existing()?.ok_or(HistoryError::NotFound)?;
+        let blob = ObjectId::from_hex(file.blob.as_bytes()).map_err(|_| HistoryError::NotFound)?;
+        Ok(repo.find_header(blob)?.size())
+    }
+
     /// What was left out of a version, and why.
     pub fn not_included(&self, version: &str) -> Result<Vec<NotIncluded>> {
         let repo = self.open_existing()?.ok_or(HistoryError::NotFound)?;
@@ -409,6 +449,8 @@ impl History {
         let Some(repo) = self.open_existing()? else {
             return Ok(nothing);
         };
+        let mut needed = needed.to_vec();
+        needed.extend(self.needed_by_pending()?);
         let commits = self.commits(&repo)?;
         let mut kept = commits.len().min(1);
         for (index, commit) in commits.iter().enumerate() {
@@ -441,6 +483,8 @@ impl History {
         }
         let _lock = self.lock()?;
         let _ = fs::remove_file(self.index_file());
+        let _ = fs::remove_file(self.journal_file());
+        let _ = remove_folder(&self.opened_dir());
         let repo = self.repo_dir();
         if repo.exists() {
             // Renamed first, so that an interruption leaves no half history.
@@ -502,7 +546,7 @@ impl History {
         }
     }
 
-    fn crash(&self, _step: &str) -> Result<()> {
+    pub(super) fn crash(&self, _step: &str) -> Result<()> {
         #[cfg(test)]
         if self.crash_at == Some(_step) {
             return Err(io::Error::other("crash").into());
@@ -510,7 +554,7 @@ impl History {
         Ok(())
     }
 
-    fn open_existing(&self) -> Result<Option<gix::Repository>> {
+    pub(super) fn open_existing(&self) -> Result<Option<gix::Repository>> {
         if !self.repo_dir().exists() {
             return Ok(None);
         }
@@ -532,7 +576,7 @@ impl History {
     }
 
     /// Newest first, down to where old versions were removed.
-    fn commits(&self, repo: &gix::Repository) -> Result<Vec<ObjectId>> {
+    pub(super) fn commits(&self, repo: &gix::Repository) -> Result<Vec<ObjectId>> {
         let first = match fs::read_to_string(self.repo_dir().join("shallow")) {
             Ok(text) => Some(text.trim().to_string()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -554,7 +598,11 @@ impl History {
         Ok(commits)
     }
 
-    fn find<'r>(&self, repo: &'r gix::Repository, version: &str) -> Result<gix::Commit<'r>> {
+    pub(super) fn find<'r>(
+        &self,
+        repo: &'r gix::Repository,
+        version: &str,
+    ) -> Result<gix::Commit<'r>> {
         let id = ObjectId::from_hex(version.as_bytes()).map_err(|_| HistoryError::NotFound)?;
         // Objects that are not versions must not be reachable by their ID.
         if !self.commits(repo)?.contains(&id) {
@@ -563,15 +611,15 @@ impl History {
         Ok(repo.find_commit(id)?)
     }
 
-    fn load_index(&self, latest: ObjectId) -> Option<Index> {
+    pub(super) fn load_index(&self, latest: ObjectId) -> Option<Index> {
         let bytes = fs::read(self.index_file()).ok()?;
         let index: Index = serde_json::from_slice(&bytes).ok()?;
         (index.version == INDEX_VERSION && index.commit == latest.to_string()).then_some(index)
     }
 
     /// Only saves time, so failing is not a problem.
-    fn save_index(&self, index: Index) {
-        let result = serde_json::to_vec(&index)
+    fn save_index(&self, index: &Index) {
+        let result = serde_json::to_vec(index)
             .map_err(io::Error::from)
             .and_then(|bytes| write_atomic(&self.index_file(), &bytes));
         if result.is_err() {
@@ -592,12 +640,7 @@ impl History {
             .flat_map(|index| &index.files)
             .map(|known| (known.path.0.as_path(), known))
             .collect();
-        let is_certain = |stamp: &Stamp| {
-            // A file touched around the last scan can change again without its
-            // timestamps moving.
-            let latest = stamp.changed_ns.unwrap_or(i64::MIN).max(stamp.modified_ns);
-            index.is_some_and(|index| latest < index.scanned_ns - TIMESTAMP_SLACK_NS)
-        };
+        let is_certain = |stamp: &Stamp| index.is_some_and(|index| index.is_certain(stamp));
         let mut files = Vec::with_capacity(found.len());
         let mut was_read = false;
         let mut progress = Progress {
@@ -839,7 +882,7 @@ fn kind_of(meta: &fs::Metadata) -> Kind {
     Kind::Plain
 }
 
-fn latest(repo: &gix::Repository) -> Result<Option<ObjectId>> {
+pub(super) fn latest(repo: &gix::Repository) -> Result<Option<ObjectId>> {
     Ok(repo
         .try_find_reference(BRANCH)?
         .and_then(|branch| branch.try_id().map(|id| id.detach())))
@@ -904,7 +947,7 @@ fn names(path: &Path) -> Result<Vec<&BStr>> {
 }
 
 /// Visit everything below a folder of a version.
-fn walk(
+pub(super) fn walk(
     repo: &gix::Repository,
     tree: ObjectId,
     at: &Path,

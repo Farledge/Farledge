@@ -1,6 +1,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { operationArgs, type OperationHandle } from './checkpoints'
+import {
+  operationArgs,
+  type ChangeStep,
+  type Comparison,
+  type OperationHandle,
+  type RestoreResult,
+} from './checkpoints'
 
 // Failures and cancelling work the same as for checkpoints.
 export {
@@ -8,6 +14,7 @@ export {
   cancelCheckpointOperation as cancelHistoryOperation,
   type CheckpointProgress as HistoryProgress,
   type OperationHandle,
+  type RestoreResult,
 } from './checkpoints'
 
 export interface HistorySettings {
@@ -60,7 +67,50 @@ export interface HistoryOverview {
   notIncluded: NotIncludedList | null
   /** Why the versions cannot be read. */
   problem: string | null
+  /** Farledge stopped while putting files back. */
+  restoreInterrupted: boolean
+  hasTrash: boolean
 }
+
+export interface HistoryStep extends ChangeStep {
+  /** Changed again after the version that is undone. */
+  changedLater: boolean
+}
+
+export type HistoryBlockedReason = ExcludedReason | 'replaced' | 'unsupported'
+
+export interface HistoryBlocked {
+  path: string
+  reason: HistoryBlockedReason
+}
+
+/** What a version changed, compared with the one before. */
+export interface VersionChanges {
+  /** `null` for the oldest version, which has nothing to compare with. */
+  previous: string | null
+  steps: HistoryStep[]
+  /** Changed too, but not in the history. */
+  blocked: HistoryBlocked[]
+  fileCount: number
+}
+
+/** What would be put back. */
+export interface HistoryPlan {
+  /** Refers to this exact list when carrying it out. */
+  token: number
+  /** Where the files are taken from. */
+  version: string
+  isRecovery: boolean
+  steps: HistoryStep[]
+  blocked: HistoryBlocked[]
+}
+
+export type PlanTarget =
+  /** Everything as it was in a version. */
+  | { type: 'return'; id: string }
+  /** Without what a version changed. */
+  | { type: 'undo'; id: string }
+  | { type: 'recovery'; choice: 'finish' | 'undo' }
 
 export interface SaveResult {
   version: HistoryVersion
@@ -108,6 +158,52 @@ export function removeOldVersions(
 
 export function deleteHistory(root: string): Promise<void> {
   return invoke('history_delete', { root })
+}
+
+export function versionChanges(root: string, id: string): Promise<VersionChanges> {
+  return invoke('history_version', { root, id })
+}
+
+export function planRestore(
+  root: string,
+  target: PlanTarget,
+  handle: OperationHandle,
+): Promise<HistoryPlan> {
+  return invoke('history_plan', { root, target, ...operationArgs(handle) })
+}
+
+/** `steps` are positions in the list with this token; `null` means all of it. */
+export function restoreFiles(
+  root: string,
+  token: number,
+  steps: number[] | null,
+  handle: OperationHandle,
+): Promise<RestoreResult> {
+  return invoke('history_restore', { root, token, steps, ...operationArgs(handle) })
+}
+
+export function dismissHistoryRestore(root: string): Promise<void> {
+  return invoke('history_dismiss_restore', { root })
+}
+
+/** A listed file in two versions. `after` is `null` for the current file. */
+export function compareVersions(
+  root: string,
+  before: string,
+  after: string | null,
+  path: string,
+): Promise<Comparison> {
+  return invoke('history_compare', { root, before, after, path })
+}
+
+/** Open a file from a version with its default app, as a read-only copy. */
+export function openHistoryVersion(
+  root: string,
+  id: string,
+  path: string,
+  label: string,
+): Promise<void> {
+  return invoke('history_open_version', { root, id, path, label })
 }
 
 /** Another window changed something; `null` means it concerns every project. */

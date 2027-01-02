@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type { ExcludedReason } from './history'
 
 export interface CheckpointSettings {
   /** Off means no new checkpoints; existing ones stay usable. */
@@ -80,6 +81,8 @@ export interface CheckpointChanges {
 export type FileVersion =
   | { type: 'missing' }
   | { type: 'notSaved'; reason: NotProtectedReason }
+  /** The same, for a version in the history. */
+  | { type: 'notIncluded'; reason: ExcludedReason }
   | { type: 'folder' }
   | { type: 'link'; target: string }
   | { type: 'tooLarge'; size: number }

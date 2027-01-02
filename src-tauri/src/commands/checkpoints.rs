@@ -26,6 +26,7 @@ use crate::checkpoint::{
     NotProtected, Origin, Outcome, Progress, ProjectSettings, Protection, Recovery, RelPath,
     RestorePlan, Settings, SkipReason, Unprotected,
 };
+use crate::history::Excluded;
 
 const CHANGED_EVENT: &str = "farledge://checkpoints-changed";
 /// The cleanup at startup holds a project's lock only for a moment.
@@ -204,19 +205,19 @@ pub struct Changes {
 
 #[derive(Serialize)]
 pub struct Problem {
-    path: String,
-    message: Option<String>,
+    pub(super) path: String,
+    pub(super) message: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
     /// The checkpoint made right before.
-    undo: String,
-    done: usize,
-    left_in_place: Vec<Problem>,
-    changed: Vec<Problem>,
-    failed: Vec<Problem>,
+    pub(super) undo: String,
+    pub(super) done: usize,
+    pub(super) left_in_place: Vec<Problem>,
+    pub(super) changed: Vec<Problem>,
+    pub(super) failed: Vec<Problem>,
 }
 
 /// One side of a comparison.
@@ -232,6 +233,10 @@ pub enum Version {
     /// It existed, but the checkpoint has no copy of it.
     NotSaved {
         reason: NotProtected,
+    },
+    /// The same, for a version in the history.
+    NotIncluded {
+        reason: Excluded,
     },
     Folder,
     Link {
@@ -258,10 +263,10 @@ pub enum Version {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
-    before: Version,
-    after: Version,
+    pub(super) before: Version,
+    pub(super) after: Version,
     /// Both versions are known to have the same contents.
-    is_same: bool,
+    pub(super) is_same: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -356,7 +361,9 @@ fn open(app: &AppHandle, root: &str) -> Reply<CheckpointService> {
     Ok(CheckpointService::open(&data_dir, &root, limits)?)
 }
 
-pub(super) async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Reply<T> + Send + 'static,
+) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(task)
         .await
         .map_err(|err| Failure::new("io", format!("Background task failed: {err}")))?
@@ -392,7 +399,11 @@ pub(super) struct Operation {
 }
 
 impl Operation {
-    pub(super) fn start(app: &AppHandle, id: String, progress: Channel<Progress>) -> (Self, Control) {
+    pub(super) fn start(
+        app: &AppHandle,
+        id: String,
+        progress: Channel<Progress>,
+    ) -> (Self, Control) {
         let cancelled = Arc::new(AtomicBool::new(false));
         locked(&app.state::<CheckpointState>().running).insert(id.clone(), cancelled.clone());
         let control = Control::new(cancelled, move |step| {
@@ -715,11 +726,11 @@ pub async fn checkpoint_restore(
 }
 
 /// The extension decides what is shown, the contents only whether it is text.
-fn version_of(
+pub(super) fn version_of<E>(
     path: &Path,
     size: u64,
-    read: impl FnOnce() -> Result<Vec<u8>, CheckpointError>,
-) -> Result<Version, CheckpointError> {
+    read: impl FnOnce() -> Result<Vec<u8>, E>,
+) -> Result<Version, E> {
     let extension = path.extension().map(|ext| ext.to_string_lossy());
     let mime = mime_for_extension(extension.as_deref());
     // SVG is text that can be shown as an image as well.
@@ -796,7 +807,7 @@ fn compare(
 }
 
 /// With the content hash of a regular file.
-fn current_version(
+pub(super) fn current_version(
     root: &Path,
     relative: &Path,
 ) -> Result<(Version, Option<String>), CheckpointError> {
@@ -828,7 +839,7 @@ fn current_version(
     let path = resolve_existing(root, &path.to_string_lossy())
         .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
     let mut hash = None;
-    let version = version_of(relative, meta.len(), || {
+    let version = version_of(relative, meta.len(), || -> io::Result<_> {
         let mut bytes = Vec::new();
         fs::File::open(&path)?
             .take(MAX_BINARY_BYTES)
